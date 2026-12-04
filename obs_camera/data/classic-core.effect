@@ -1,0 +1,326 @@
+
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d denoised_tex;
+uniform texture2d refImage;
+
+uniform float redWeight;
+uniform float blueGreenWeight;
+uniform float clipMin;
+uniform float clipMax;
+uniform bool spillEnable;
+uniform bool enable_ss;
+uniform bool screenIsGreen;
+uniform bool spillAlphaCtrlLevel;
+
+// 一个像素对应的 uv 步长(1/w, 1/h), 供切向抗锯齿按像素取邻域.
+uniform float2 texelSize;
+
+uniform float3 multiply;
+uniform float spill_red_weight;
+uniform float spill_blue_weight;
+uniform float constants;
+uniform float saturation;
+uniform float gamma;
+uniform float gain;
+
+sampler_state textureSampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData vert_in)
+{
+    VertData vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv = vert_in.uv;
+    return vert_out;
+}
+
+float fused_linear_rgb2hsvOnlyH(float r, float g, float b)
+{
+    float minv = min(min(r, g), b);
+    float maxv = max(max(r, g), b);
+    float delta = maxv - minv;
+    if (maxv == 0.0) {
+        return 0.0;
+    }
+    float retH;
+    if (delta == 0.0) {
+        retH = 0.0;
+    } else if (r == maxv) {
+        retH = (g - b) / delta;
+    } else if (g == maxv) {
+        retH = 2.0 + (b - r) / delta;
+    } else {
+        retH = 4.0 + (r - g) / delta;
+    }
+    retH *= 1.0 / 6.0;
+    if (retH < 0.0) {
+        retH += 1.0;
+    }
+    return retH;
+}
+
+float fused_rgb709_to_y(float r, float g, float b)
+{
+    return 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+}
+
+float3 fused_applySaturation(float3 rgb, float sat)
+{
+    if (sat != 1.0) {
+        float lum = fused_rgb709_to_y(rgb.x, rgb.y, rgb.z);
+        float sat2 = (1.0 - sat) * lum;
+        rgb.x = sat2 + sat * rgb.x;
+        rgb.y = sat2 + sat * rgb.y;
+        rgb.z = sat2 + sat * rgb.z;
+    }
+    return rgb;
+}
+
+float3 fused_applyGain(float3 rgb, float g)
+{
+    if (g != 1.0) {
+        rgb.x = rgb.x * g;
+        rgb.y = rgb.y * g;
+        rgb.z = rgb.z * g;
+    }
+    return rgb;
+}
+
+float3 fused_applyGamma(float3 rgb, float gm)
+{
+    if (gm == 2.0) {
+        if (rgb.x > 0.0) rgb.x = sqrt(rgb.x);
+        if (rgb.y > 0.0) rgb.y = sqrt(rgb.y);
+        if (rgb.z > 0.0) rgb.z = sqrt(rgb.z);
+    } else if (gm != 1.0) {
+        float invGamma = 1.0 / gm;
+        if (rgb.x > 0.0) rgb.x = pow(rgb.x, invGamma);
+        if (rgb.y > 0.0) rgb.y = pow(rgb.y, invGamma);
+        if (rgb.z > 0.0) rgb.z = pow(rgb.z, invGamma);
+    }
+    return rgb;
+}
+
+// 在任意 uv 处重算"高低切之后"的 alpha, 与主函数第一步/第三步同式同参。
+// 供切向抗锯齿取邻域用; 只读 denoised_tex 与 refImage, 不碰 image, 故不影响 RGB 锐度。
+float zs_pikAlphaAt(float2 uv)
+{
+    float4 dn = denoised_tex.Sample(textureSampler, uv);
+    float4 c  = refImage.Sample(textureSampler, uv);
+
+    float pk;
+    float ck;
+    float cm;
+    if (screenIsGreen) {
+        pk = max(0.0, dn.y - dn.x * redWeight - dn.z * blueGreenWeight);
+        ck = max(1e-10, c.y - c.x * redWeight - c.z * blueGreenWeight);
+        cm = c.y;
+    } else {
+        pk = max(0.0, dn.z - dn.x * redWeight - dn.y * blueGreenWeight);
+        ck = max(1e-10, c.z - c.x * redWeight - c.y * blueGreenWeight);
+        cm = c.z;
+    }
+
+    float a = (cm > 0.0 && pk > 0.0) ? (1.0 - pk / ck) : 1.0;
+    a = saturate(a);
+    return saturate((a - clipMin) / (clipMax - clipMin));
+}
+
+//   - 做法: 用中心差分求 alpha 梯度, 取其垂直方向(即边缘走向)作切向, 沿切向做 1-2-1 三点加权平均。
+//     平均方向与边缘平行, 完全不跨越边缘, 因此消掉轮廓抖动而不会让抠像边缘变糊。
+//   - 用中心差分而非 ddx/ddy: 后者按 2x2 quad 求导, 同一 quad 内四个像素方向相同, 会带来块状方向误差。
+//   - 梯度趋于 0 处(纯前景/纯背景等平坦区)切向无定义, 原样返回, 保证平坦区逐位不变。
+float zs_edgeDirectedAA(float2 uv, float aCenter)
+{
+    float2 tx = texelSize;
+
+    float aL = zs_pikAlphaAt(uv + float2(-tx.x, 0.0));
+    float aR = zs_pikAlphaAt(uv + float2( tx.x, 0.0));
+    float aU = zs_pikAlphaAt(uv + float2(0.0, -tx.y));
+    float aD = zs_pikAlphaAt(uv + float2(0.0,  tx.y));
+
+    // 每像素变化量(中心差分)。
+    float gradX = 0.5 * (aR - aL);
+    float gradY = 0.5 * (aD - aU);
+    float gradLen = sqrt(gradX * gradX + gradY * gradY);
+
+    if (gradLen < 1e-4) {
+        return aCenter;
+    }
+
+    // 切向 = 梯度旋转 90 度, 即沿边缘走向; 再换算成 1 像素的 uv 偏移。
+    float2 dirPix = float2(-gradY, gradX) / gradLen;
+    float2 stepUV = float2(dirPix.x * tx.x, dirPix.y * tx.y);
+
+    float aPrev = zs_pikAlphaAt(uv - stepUV);
+    float aNext = zs_pikAlphaAt(uv + stepUV);
+
+    return 0.25 * aPrev + 0.5 * aCenter + 0.25 * aNext;
+}
+
+float4 PSPikDespill(VertData vert_in) : TARGET
+{
+    float4 srcPix = image.Sample(textureSampler, vert_in.uv);
+    float4 dnPix  = denoised_tex.Sample(textureSampler, vert_in.uv);
+    float4 cPix   = refImage.Sample(textureSampler, vert_in.uv);
+
+    float4 outPix;
+    outPix.x = srcPix.x;
+    outPix.y = srcPix.y;
+    outPix.z = srcPix.z;
+    outPix.w = 1.0;
+
+    // 第一步: 分量差分(alpha 用 denoised 采样值).
+    float pfgKey;
+    float cKey;
+    float cMain;
+    if (screenIsGreen) {
+        pfgKey = max(0.0, dnPix.y - dnPix.x * redWeight - dnPix.z * blueGreenWeight);
+        cKey   = max(1e-10, cPix.y - cPix.x * redWeight - cPix.z * blueGreenWeight);
+        cMain  = cPix.y;
+    } else {
+        pfgKey = max(0.0, dnPix.z - dnPix.x * redWeight - dnPix.y * blueGreenWeight);
+        cKey   = max(1e-10, cPix.z - cPix.x * redWeight - cPix.y * blueGreenWeight);
+        cMain  = cPix.z;
+    }
+
+    float alpha = (cMain > 0.0 && pfgKey > 0.0) ? (1.0 - pfgKey / cKey) : 1.0;
+
+    if (enable_ss && alpha < 1.0) {
+        float factor = alpha - 1.0;
+        outPix.x = max(0.0, srcPix.x + cPix.x * factor); //here
+        outPix.y = max(0.0, srcPix.y + cPix.y * factor);
+        outPix.z = max(0.0, srcPix.z + cPix.z * factor);
+    }
+
+    alpha = saturate(alpha);
+
+    float alphaClipped = saturate((alpha - clipMin) / (clipMax - clipMin));
+
+    // 亚像素:
+    float alphaAA = zs_edgeDirectedAA(vert_in.uv, alphaClipped);
+
+    // 第四步: 亮度增强(diff 与输出 alpha 同源, RGB 与 alpha 一致).
+    float diff = alphaAA - alpha;
+    if (diff > 0.0) {
+        float luminance = (0.2126729 * srcPix.x + 0.7151522 * srcPix.y + 0.0721750 * srcPix.z);
+        float diff2 = diff * luminance;
+        outPix.x += diff2;
+        outPix.y += diff2;
+        outPix.z += diff2;
+        alpha = alphaAA;
+    } else if (diff < 0.0) {
+        float ratio = alphaAA / alpha;
+        outPix.x *= ratio;
+        outPix.y *= ratio;
+        outPix.z *= ratio;
+        alpha = alphaAA;
+    }
+    outPix.w = alpha;
+
+    if (!spillEnable) {
+        return float4(outPix.x, outPix.y, outPix.z, alpha);
+    }
+
+    // ==================== 阶段二: chillSpill_green_rbOut ====================
+    float orgR = outPix.x;
+    float orgG = outPix.y;
+    float orgB = outPix.z;
+    float orgA = outPix.w;
+
+    // 溢色强度控制: 纯前景(alpha>=1.0)不溢色, 直接透传(对齐 CUDA chillSpill kernel).
+    if (spillAlphaCtrlLevel && orgA >= 1.0) {
+        return float4(orgR, orgG, orgB, orgA);
+    }
+
+    float hue = fused_linear_rgb2hsvOnlyH(orgR, orgG, orgB);
+
+    float r = orgR * multiply.x;
+    float g = orgG * multiply.y;
+    float b = orgB * multiply.z;
+    float a = 1.0;
+
+    if (screenIsGreen) {
+        // 绿幕: 去 G 还原 R,B (对齐 chillSpill_green_rbOut).
+        if (hue < 0.33333) {
+            float spillDiff = ((b * spill_red_weight) + (r * (1.0 - spill_red_weight)));
+            a = max(0.0, g - spillDiff);
+            if (g > spillDiff) {
+                g = spillDiff;
+            }
+            r = orgR;
+            b = orgB;
+        } else {
+            float spillDiff = ((r * spill_blue_weight) + (b * (1.0 - spill_blue_weight)));
+            a = max(0.0, g - spillDiff);
+            if (g > spillDiff) {
+                g = spillDiff;
+            }
+            r = orgR;
+            b = orgB;
+        }
+    } else {
+        // 蓝幕: 去 B 还原 R,G, hue 阈值 0.6666 (对齐 chillSpill_blue_rgOut).
+        if (hue < 0.6666) {
+            float spillDiff = ((r * spill_red_weight) + (g * (1.0 - spill_red_weight)));
+            a = max(0.0, b - spillDiff);
+            if (b > spillDiff) {
+                b = spillDiff;
+            }
+            r = orgR;
+            g = orgG;
+        } else {
+            float spillDiff = ((g * spill_blue_weight) + (r * (1.0 - spill_blue_weight)));
+            a = max(0.0, b - spillDiff);
+            if (b > spillDiff) {
+                b = spillDiff;
+            }
+            r = orgR;
+            g = orgG;
+        }
+    }
+
+    float ampR = constants * a;
+    float ampG = constants * a;
+    float ampB = constants * a;
+
+    float inv_a = (1.0 - a);
+    r = ampR + r * inv_a;
+    g = ampG + g * inv_a;
+    b = ampB + b * inv_a;
+
+    float3 rgb  = float3(r, g, b);
+    float3 ret2 = float3(r, g, b);
+
+    rgb = fused_applySaturation(rgb, saturation);
+    rgb = fused_applyGamma(rgb, gamma);
+    rgb = fused_applyGain(rgb, gain);
+
+    inv_a = (1.0 - a);
+    r = ret2.x * inv_a + a * rgb.x;
+    g = ret2.y * inv_a + a * rgb.y;
+    b = ret2.z * inv_a + a * rgb.z;
+    r = saturate(r);
+    g = saturate(g);
+    b = saturate(b);
+    return float4(r, g, b, orgA);
+}
+
+technique Draw
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader = PSPikDespill(vert_in);
+    }
+}

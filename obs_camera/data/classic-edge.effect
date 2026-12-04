@@ -1,0 +1,178 @@
+
+
+uniform float4x4 ViewProj;
+uniform texture2d image;    // 融合 pass: mattingTex(sRGB); 其余 pass: 主输入
+uniform texture2d image2;   // 融合 pass: X 腐蚀图(沿 Y 再做 min)
+uniform texture2d image3;   // 融合 pass: 原始 alpha(mix 的 src)
+uniform texture2d image4;   // 融合 pass: edgeMask(mix 的 mask)
+
+uniform float2 texelStep;   // 可分离方向步长(1/w,0) 或 (0,1/h)
+uniform float clipMin;      // 高低切 edgeBlack(仍 uniform, 不写死)
+uniform float clipMax;      // 高低切 edgeWhite(仍 uniform, 不写死)
+uniform float val;          // 结构张量缩放: 2*sy^2/(2*sy+1), sy=smooth(10)
+uniform float redWeight;    // PIK redWeight
+uniform float gbWeight;     // PIK blueGreenWeight
+uniform bool isGreen;       // PIK 绿幕/蓝幕
+uniform bool doUnpremulti;  // true=先反预乘(rgb/a)再预乘; 对齐 !unPreMulti_disenable
+
+sampler_state textureSampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+sampler_state pointSampler {
+    Filter   = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData vert_in)
+{
+    VertData vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv = vert_in.uv;
+    return vert_out;
+}
+
+// PIK alpha(与通用版 PSPikAlpha 逐字一致)
+float4 PSPikAlpha(VertData vert_in) : TARGET
+{
+    float4 s = image.Sample(textureSampler, vert_in.uv);
+    float4 c = image2.Sample(textureSampler, vert_in.uv);
+
+    float pfg;
+    float cKey;
+    if (isGreen) {
+        pfg  = s.y - s.x * redWeight - s.z * gbWeight;
+        cKey = c.y - c.x * redWeight - c.z * gbWeight;
+    } else {
+        pfg  = s.z - s.x * redWeight - s.y * gbWeight;
+        cKey = c.z - c.x * redWeight - c.y * gbWeight;
+    }
+
+    float alpha;
+    if (pfg <= 0.0) {
+        alpha = 1.0;
+    } else if (cKey <= 0.0) {
+        alpha = 1.0;
+    } else {
+        alpha = 1.0 - pfg / cKey;
+    }
+    alpha = saturate(alpha);
+    return float4(alpha, alpha, alpha, alpha);
+}
+
+// 边缘检测 box: smooth=10 -> 对称窗 [-5,+4], 归一化除以 10(编译期展开)
+float4 PSBox(VertData vert_in) : TARGET
+{
+    float sum = 0.0;
+    [unroll] for (int i = -5; i <= 4; i++) {
+        sum += image.Sample(pointSampler, vert_in.uv + texelStep * float(i)).r;
+    }
+    float v = sum / 10.0;
+    return float4(v, v, v, v);
+}
+
+// 中心差分(与通用版一致)
+float4 PSDiff(VertData vert_in) : TARGET
+{
+    float prev = image.Sample(pointSampler, vert_in.uv - texelStep).r;
+    float next = image.Sample(pointSampler, vert_in.uv + texelStep).r;
+    float d = (next - prev) * 0.5;
+    return float4(d, d, d, d);
+}
+
+// 结构张量特征值 + 高低切融合(val uniform 下发, 对齐 BlueErode u_val; clipMin/clipMax 仍走 uniform)
+// grad0=image, grad1=image2, 同点采样各 1 次算特征值 e 后直接高低切, 省掉一次全屏中转读写。
+float4 PSEdgeTensorWhiteBlack(VertData vert_in) : TARGET
+{
+    float gx = image.Sample(pointSampler, vert_in.uv).r * val;
+    float gy = image2.Sample(pointSampler, vert_in.uv).r * val;
+
+    float Jx = gx * gx;
+    float Jy = gy * gy;
+    float Jxy = gx * gy;
+
+    float sqD = Jx * Jx - 2.0 * Jx * Jy + Jy * Jy + 4.0 * Jxy * Jxy;
+    float D = sqrt(max(sqD, 0.0));
+    float e1 = (Jx + Jy + D) * 0.5;
+    float e = sqrt(max(e1, 0.0));
+
+    float outA = e;
+    if (e > 0.0 && e <= 1.0) {
+        float clipped;
+        if (e <= clipMin) {
+            clipped = 0.0;
+        } else if (e >= clipMax) {
+            clipped = 1.0;
+        } else {
+            clipped = (e - clipMin) / (clipMax - clipMin);
+        }
+        outA = saturate(clipped);
+    }
+    return float4(outA, outA, outA, outA);
+}
+
+// 提取 mattingImg 的 alpha
+float4 PSExtractAlpha(VertData vert_in) : TARGET
+{
+    float a = image.Sample(textureSampler, vert_in.uv).a;
+    return float4(a, a, a, a);
+}
+
+// 腐蚀(min): 1080 X 方向 -> 半径 2, 窗 [-2,+2] 编译期展开(仅 X 腐蚀 pass 用)
+float4 PSErode(VertData vert_in) : TARGET
+{
+    float m = 1.0e30;
+    [unroll] for (int i = -2; i <= 2; i++) {
+        m = min(m, image.Sample(pointSampler, vert_in.uv + texelStep * float(i)).r);
+    }
+    return float4(m, m, m, m);
+}
+
+// 融合: Y 方向 min 腐蚀(image2=X腐蚀图) -> 与 image3(原alpha)按 image4(edgeMask)mix -> 预乘 image(mattingTex)
+// onlyPreMulti 分支: 整幅直接用 mix 后的 alpha 预乘。
+float4 PSErodeYMixPremulti(VertData vert_in) : TARGET
+{
+    float erodeA = 1.0e30;
+    [unroll] for (int i = -2; i <= 2; i++) {
+        erodeA = min(erodeA, image2.Sample(pointSampler, vert_in.uv + texelStep * float(i)).r);
+    }
+    float origA = image3.Sample(pointSampler, vert_in.uv).r;
+    float mask  = saturate(image4.Sample(pointSampler, vert_in.uv).r);
+    float ea    = erodeA * mask + origA * (1.0 - mask);
+
+    float4 mattingPix = image.Sample(textureSampler, vert_in.uv);
+    float3 rgb = mattingPix.rgb;
+    if (doUnpremulti && mattingPix.a > 0.002) { rgb = mattingPix.rgb / mattingPix.a; }
+    return float4(saturate(rgb * ea),saturate(ea));
+}
+
+// showMode 调试可视化(与通用版一致)
+float4 PSDebugAlpha(VertData vert_in) : TARGET
+{
+    float a = image.Sample(textureSampler, vert_in.uv).r;
+    if (a > 1.001) {
+        return float4(1.0, 1.0, 0.0, 1.0);
+    } else if (a >= 1.0) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    } else if (a > 0.0) {
+        return float4(a, 0.0, 0.0, 1.0);
+    } else {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+}
+
+technique PikAlpha         { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSPikAlpha(vert_in); } }
+technique BoxEdge              { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSBox(vert_in); } }
+technique Diff             { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSDiff(vert_in); } }
+technique EdgeTensorWhiteBlack { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSEdgeTensorWhiteBlack(vert_in); } }
+technique ExtractAlpha     { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSExtractAlpha(vert_in); } }
+technique Erode            { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSErode(vert_in); } }
+technique ErodeYMixPremulti{ pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSErodeYMixPremulti(vert_in); } }
+technique DebugAlpha       { pass { vertex_shader = VSDefault(vert_in); pixel_shader = PSDebugAlpha(vert_in); } }

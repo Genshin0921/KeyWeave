@@ -1,0 +1,56 @@
+
+uniform float4x4 ViewProj;
+uniform texture2d image;  // Y
+uniform texture2d image1; // U
+uniform texture2d image2; // V
+
+sampler_state textureSampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData vert_in)
+{
+    VertData vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv = vert_in.uv;
+    return vert_out;
+}
+
+float srgb2lin(float c) //LSNEW16bit
+{ //LSNEW16bit
+    if (c <= 0.04045) //LSNEW16bit
+        return c / 12.92; //LSNEW16bit
+    return pow((c + 0.055) / 1.055, 2.4); //LSNEW16bit
+} //LSNEW16bit
+
+float4 PSReverse16Yuv(VertData vert_in) : TARGET
+{
+    float Y = image.Sample(textureSampler, vert_in.uv).x;
+    float U = image1.Sample(textureSampler, vert_in.uv).x - 0.5;
+    float V = image2.Sample(textureSampler, vert_in.uv).x - 0.5;
+
+    float r = Y + V * 1.5748;
+    float b = Y + U * 1.8556;
+    float g = (Y - 0.2126 * r - 0.0722 * b) / 0.7152;
+
+    r = saturate(srgb2lin(saturate(r))); //LSNEW16bit
+    g = saturate(srgb2lin(saturate(g))); //LSNEW16bit
+    b = saturate(srgb2lin(saturate(b))); //LSNEW16bit
+    return float4(r, g, b, 1.0); //LSNEW16bit
+}
+
+technique Reverse
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSReverse16Yuv(vert_in);
+    }
+}

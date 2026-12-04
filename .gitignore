@@ -1,0 +1,13 @@
+**/build/
+**/build-*/
+__pycache__/
+*.dll
+*.exe
+*.obj
+*.lib
+*.pdb
+*.log
+*.mp4
+*.mkv
+*.rgba32f
+*.data

@@ -1,0 +1,66 @@
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform bool vFlip;
+uniform float srcWidth; // 源图宽度(像素), 输出目标宽度 = srcWidth * 3
+
+sampler_state textureSampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData vert_in)
+{
+    VertData vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv = vert_in.uv;
+    return vert_out;
+}
+
+float lin2srgb(float c)
+{
+    if (c <= 0.0031308)
+        return 12.92 * c;
+    return (1.0 + 0.055) * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float PSPack16Yuv(VertData vert_in) : TARGET
+{
+    float outWidth = srcWidth * 3.0;
+    int outX = (int) floor(vert_in.uv.x * outWidth);
+    int srcX = outX / 3;
+    int lane = outX - srcX * 3; // outX % 3
+
+    float2 uv;
+    uv.x = ((float) srcX + 0.5) / srcWidth;
+    uv.y = vFlip ? (1.0 - vert_in.uv.y) : vert_in.uv.y;
+    float4 v = image.Sample(textureSampler, uv);
+
+    float r = saturate(lin2srgb(v.x));
+    float g = saturate(lin2srgb(v.y));
+    float b = saturate(lin2srgb(v.z));
+
+    float Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    float U = (b - Y) / 1.8556 + 0.5; // full range 709
+    float V = (r - Y) / 1.5748 + 0.5;
+
+    float outVal = saturate(Y);
+    if (lane == 1)      outVal = saturate(U);
+    else if (lane == 2) outVal = saturate(V);
+    return outVal;
+}
+
+technique Pack
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSPack16Yuv(vert_in);
+    }
+}
