@@ -19,7 +19,7 @@
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) {
-    return "CyanMirror Classic Green Filter (1080x1920 SDR, one-click calibration or imported reference)";
+    return "织影抠像滤镜（KeyWeave Filter） (1080x1920 SDR, one-click calibration or imported reference)";
 }
 namespace {
 using namespace cyanmirror::classic_filter;
@@ -153,7 +153,7 @@ obs_properties_t *properties(void *ptr) {
                                     OBS_PATH_FILE,"Reference data (*.data *.rgba32f);;All files (*.*)",nullptr);
     obs_property_set_long_description(r,"Import an unscaled classic green-screen reference. The filter passes the original video through without a usable reference.");
     auto *button=obs_properties_add_button(p,CalibrationButton,"One-click calibration (green screen)",request_calibration);
-    obs_property_set_long_description(button,"With only the green screen in view, sample the input before any CyanMirror keying. A failed sample leaves the old calibration in place.");
+    obs_property_set_long_description(button,"With only the green screen in view, sample the input before any KeyWeave keying. A failed sample leaves the old calibration in place.");
     if(ptr){
         auto &f=*static_cast<Filter *>(ptr);
         std::lock_guard<std::mutex> lock(f.mutex);
@@ -375,7 +375,7 @@ bool obs_module_load(void) {
     info.id="cyanmirror_classic_filter";
     info.type=OBS_SOURCE_TYPE_FILTER;
     info.output_flags=OBS_SOURCE_VIDEO|OBS_SOURCE_SRGB;
-    info.get_name=[](void *)->const char *{return "CyanMirror Classic Green Filter";};
+    info.get_name=[](void *)->const char *{return "织影抠像滤镜（KeyWeave Filter）";};
     info.create=create;info.destroy=destroy;info.get_properties=properties;info.update=update;info.video_render=render;info.video_tick=tick;
     obs_register_source(&info);
     return true;

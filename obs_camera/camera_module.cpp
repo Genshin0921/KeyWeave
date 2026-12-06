@@ -22,9 +22,9 @@
 
 OBS_DECLARE_MODULE()
 #ifdef CYANMIRROR_FUSED_PREVIEW_PACKAGE
-MODULE_EXPORT const char *obs_module_description(void) { return "CyanMirror Professional camera preview (separate source, green 1080x1920 SDR)"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "KeyWeave Professional camera preview (separate source, green 1080x1920 SDR)"; }
 #else
-MODULE_EXPORT const char *obs_module_description(void) { return "Classic camera core reconstruction bootstrap (not full-chain equivalent)"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "KeyWeave Camera (1080x1920 SDR classic green keying)"; }
 #endif
 
 struct Camera {
@@ -595,10 +595,10 @@ static obs_properties_t *properties(void *v) {
 MODULE_EXPORT bool obs_module_load(void) {
 #ifdef CYANMIRROR_FUSED_PREVIEW_PACKAGE
     obs_source_info i{};i.id="cyanmirror_fused_camera_preview";i.type=OBS_SOURCE_TYPE_INPUT;
-    i.get_name=[](void*){return "CyanMirror 专业摄像头（Fused 预览）";};
+    i.get_name=[](void*){return "织影专业摄像头（Fused 预览）";};
 #else
     obs_source_info i{};i.id="cyanmirror_classic_camera_core";i.type=OBS_SOURCE_TYPE_INPUT;
-    i.get_name=[](void*){return "CyanMirror Classic Camera (core bootstrap)";};
+    i.get_name=[](void*){return "织影摄像头 (KeyWeave Camera)";};
 #endif
     i.output_flags=OBS_SOURCE_VIDEO|OBS_SOURCE_CUSTOM_DRAW|OBS_SOURCE_SRGB;
     i.create=create;i.destroy=destroy;i.update=update;i.get_defaults=defaults;i.get_properties=properties;

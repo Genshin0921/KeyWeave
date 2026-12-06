@@ -11,3 +11,4 @@ __pycache__/
 *.mkv
 *.rgba32f
 *.data
+!dist/KeyWeave-Setup-*-Win64.exe
