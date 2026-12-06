@@ -26,10 +26,10 @@ if not lib.CreateCompressor(4,None,ctypes.byref(compressor)):  # XPRESS_HUFF; bu
     raise ctypes.WinError(ctypes.get_last_error())
 known={}
 rc=["#pragma code_page(65001)",'1 RT_MANIFEST "keyweave.manifest"',"#include <winver.h>",
-    "1 VERSIONINFO", "FILEVERSION 1,0,0,0", "PRODUCTVERSION 1,0,0,0", "FILEOS VOS_NT_WINDOWS32",
+    "1 VERSIONINFO", "FILEVERSION 1,0,1,0", "PRODUCTVERSION 1,0,1,0", "FILEOS VOS_NT_WINDOWS32",
     "FILETYPE VFT_APP","BEGIN",' BLOCK "StringFileInfo"',' BEGIN','  BLOCK "040904B0"','  BEGIN',
     '   VALUE "FileDescription", "KeyWeave Setup"','   VALUE "ProductName", "KeyWeave"',
-    '   VALUE "FileVersion", "1.0.0"','   VALUE "ProductVersion", "1.0.0"','  END',' END',
+    '   VALUE "FileVersion", "1.0.1"','   VALUE "ProductVersion", "1.0.1"','  END',' END',
     ' BLOCK "VarFileInfo"',' BEGIN','  VALUE "Translation", 0x409, 1200',' END','END']
 # Numeric resource type avoids depending on the manifest macro header.
 rc[1]='1 24 "keyweave.manifest"'

@@ -7,8 +7,10 @@
 #include <commctrl.h>
 #include <compressapi.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -84,6 +86,102 @@ fs::path validate_root(const fs::path &chosen){
         fail(L"请选择 64 位 OBS 的根目录（含 bin/64bit/obs64.exe 和 obs.dll），不是 obs-plugins 子目录。");
     return root;
 }
+struct Candidate {fs::path root;std::wstring hint;};
+std::wstring registry(HKEY hive,const wchar_t *key,const wchar_t *name,DWORD view){
+    constexpr DWORD type=RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ;
+    DWORD size=0;
+    if(RegGetValueW(hive,key,name,type|view,nullptr,nullptr,&size)!=ERROR_SUCCESS||
+       size<sizeof(wchar_t)||size>256*1024)return {};
+    std::vector<wchar_t> value(size/sizeof(wchar_t)+1);
+    return RegGetValueW(hive,key,name,type|view,nullptr,value.data(),&size)==ERROR_SUCCESS
+        ? std::wstring(value.data()):std::wstring{};
+}
+std::wstring environment(const wchar_t *key){
+    const auto n=GetEnvironmentVariableW(key,nullptr,0);
+    if(!n||n>32768)return {};
+    std::wstring s(n,L'\0');
+    const auto actual=GetEnvironmentVariableW(key,s.data(),n);
+    if(!actual||actual>=n)return {};
+    s.resize(actual);return s;
+}
+std::wstring trim(std::wstring text){
+    const auto first=text.find_first_not_of(L" \t\r\n");
+    if(first==std::wstring::npos)return {};
+    text=text.substr(first,text.find_last_not_of(L" \t\r\n")-first+1);
+    if(text.size()>1&&text.front()==L'"'&&text.back()==L'"')text=text.substr(1,text.size()-2);
+    return text;
+}
+bool name_is(const fs::path &part,const wchar_t *name){return !_wcsicmp(part.wstring().c_str(),name);}
+void add_candidate(std::vector<Candidate> &out,const std::wstring &hintPath,const wchar_t *hint){
+    const auto path=trim(hintPath);
+    if(path.empty())return;
+    fs::path candidate(path);
+    // App Paths, registry and running-process hints must point to local
+    // absolute paths; don't traverse arbitrary network locations.
+    if(!candidate.is_absolute()||candidate.root_name().native().size()!=2||
+       candidate.root_name().native()[1]!=L':')return;
+    if(name_is(candidate.filename(),L"obs64.exe"))candidate=candidate.parent_path();
+    if(name_is(candidate.filename(),L"64bit")&&name_is(candidate.parent_path().filename(),L"bin"))
+        candidate=candidate.parent_path().parent_path();
+    try {
+        auto root=validate_root(candidate);
+        if(std::none_of(out.begin(),out.end(),[&](const Candidate &x){return !_wcsicmp(x.root.c_str(),root.c_str());}))
+            out.push_back({std::move(root),hint});
+    }catch(const Error &){ }catch(const fs::filesystem_error &){ }
+}
+void installed_candidates(std::vector<Candidate> &out){
+    constexpr DWORD views[]={RRF_SUBKEY_WOW6464KEY,RRF_SUBKEY_WOW6432KEY};
+    const HKEY hives[]={HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER};
+    constexpr auto uninstall=L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    for(const auto hive:hives) for(const auto view:views){
+        add_candidate(out,registry(hive,L"SOFTWARE\\OBS Studio",nullptr,view),L"OBS 安装记录");
+        add_candidate(out,registry(hive,L"SOFTWARE\\OBS Studio",L"InstallLocation",view),L"OBS 安装记录");
+        add_candidate(out,registry(hive,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\obs64.exe",nullptr,view),L"OBS 应用注册");
+        HKEY key=nullptr;
+        const auto access=view==RRF_SUBKEY_WOW6464KEY?KEY_WOW64_64KEY:KEY_WOW64_32KEY;
+        if(RegOpenKeyExW(hive,uninstall,0,KEY_ENUMERATE_SUB_KEYS|access,&key)!=ERROR_SUCCESS)continue;
+        struct RegHandle{HKEY h;~RegHandle(){RegCloseKey(h);}} close{key};
+        for(DWORD index=0;;++index){
+            wchar_t id[256]{};
+            DWORD n=256;
+            const auto rc=RegEnumKeyExW(key,index,id,&n,nullptr,nullptr,nullptr,nullptr);
+            if(rc==ERROR_MORE_DATA)continue;
+            if(rc!=ERROR_SUCCESS)break;
+            const auto full=std::wstring(uninstall)+L"\\"+id;
+            const auto display=registry(hive,full.c_str(),L"DisplayName",view);
+            if(_wcsnicmp(display.c_str(),L"OBS Studio",10)!=0||
+               (display.size()>10&&display[10]!=L' '&&display[10]!=L'('))continue;
+            add_candidate(out,registry(hive,full.c_str(),L"InstallLocation",view),L"OBS 卸载记录");
+        }
+    }
+    for(const wchar_t *key:{L"ProgramW6432",L"ProgramFiles",L"ProgramFiles(x86)"}){
+        const auto dir=environment(key);
+        if(!dir.empty())add_candidate(out,(fs::path(dir)/L"obs-studio").wstring(),L"Windows 默认安装目录");
+    }
+}
+std::vector<Candidate> detect_obs(){
+    std::vector<Candidate> found;
+    std::vector<wchar_t> path(32768);
+    const auto length=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
+    if(length&&length<path.size()){
+        const auto dir=fs::path(path.data()).parent_path();
+        // If the installer was deliberately placed in a portable OBS, offer it
+        // as a candidate, without scanning drives or treating it as the default.
+        installed_candidates(found);
+        add_candidate(found,dir.wstring(),L"安装器旁的便携 OBS");
+    }else installed_candidates(found);
+    Handle snap{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0)};
+    PROCESSENTRY32W p{};p.dwSize=sizeof(p);
+    if(snap.v!=INVALID_HANDLE_VALUE&&Process32FirstW(snap.v,&p))do{
+        if(!_wcsicmp(p.szExeFile,L"obs64.exe")){
+            Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,p.th32ProcessID)};
+            DWORD n=static_cast<DWORD>(path.size());
+            if(process.v&&QueryFullProcessImageNameW(process.v,0,path.data(),&n))
+                add_candidate(found,std::wstring(path.data(),n),L"正在运行的 OBS");
+        }
+    }while(Process32NextW(snap.v,&p));
+    return found;
+}
 void write_resource(Decoder &d,const Item &i,const fs::path &file){
     const auto mod=GetModuleHandleW(nullptr);
     const auto res=FindResourceW(mod,MAKEINTRESOURCEW(i.id),RT_RCDATA);
@@ -136,7 +234,7 @@ fs::path install(const fs::path &root,unsigned mask){
             changes.push_back(std::move(c));
         }
         std::ofstream listing(job/L"manifest.tsv",std::ios::binary);
-        listing<<"KeyWeave 1.0.0\nprevious-file\trelative-path\n";
+        listing<<"KeyWeave 1.0.1\nprevious-file\trelative-path\n";
         for(const auto &f:changes)listing<<(f.existed?"restore from previous/":"new file")<<'\t'<<f.rel.generic_u8string()<<'\n';
         listing.close();
         if(!listing)fail(L"无法保存回滚清单");
@@ -172,7 +270,7 @@ unsigned select_components(){
     if(FAILED(TaskDialogIndirect(&dlg,&r,nullptr,nullptr)))fail(L"无法打开安装界面");
     return r==100?3:r==101?1:r==102?2:0;
 }
-fs::path select_root(){
+fs::path browse_root(const fs::path &initial={}){
     COM com;
     if(FAILED(com.hr))fail(L"无法初始化文件夹选择器");
     ComPtr<IFileDialog> dlg;
@@ -180,13 +278,95 @@ fs::path select_root(){
         fail(L"无法打开文件夹选择器");
     FILEOPENDIALOGOPTIONS opt{};
     dlg->GetOptions(&opt); dlg->SetOptions(opt|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST);
-    dlg->SetTitle(L"选择 OBS 根目录：应含 bin、obs-plugins、data");
+    dlg->SetTitle(L"选择 OBS 根目录（仅在未找到或需要换位置时）");
+    ComPtr<IShellItem> start;
+    if(!initial.empty()&&SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(),nullptr,IID_PPV_ARGS(&start))))
+        dlg->SetFolder(start.Get());
     const auto hr=dlg->Show(nullptr);
     if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return {};
     if(FAILED(hr))fail(L"无法选择 OBS 文件夹");
     ComPtr<IShellItem> item;PWSTR str=nullptr;
     if(FAILED(dlg->GetResult(&item))||FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&str)))fail(L"无法读取文件夹路径");
     fs::path path(str);CoTaskMemFree(str);return path;
+}
+fs::path choose_target(const std::vector<Candidate> &found){
+    // With one verified installation, the normal path goes straight to the
+    // location/Install confirmation. Only multiple results need a chooser.
+    if(found.empty()){
+        MessageBoxW(nullptr,L"未自动找到 OBS。可手动选择便携版或自定义安装的 OBS 根目录。",
+                    Caption,MB_OK|MB_ICONINFORMATION);
+        return browse_root();
+    }
+    if(found.size()==1)return found[0].root;
+    const auto count=std::min<size_t>(found.size(),24);
+    std::vector<std::wstring> labels;
+    std::vector<TASKDIALOG_BUTTON> buttons;labels.reserve(count);
+    for(size_t i=0;i<count;++i)labels.push_back(found[i].hint+L"\n"+found[i].root.wstring());
+    for(size_t i=0;i<count;++i)buttons.push_back({static_cast<int>(100+i),labels[i].c_str()});
+    buttons.push_back({200,L"选择其他 OBS 文件夹"});
+    TASKDIALOGCONFIG dlg{};dlg.cbSize=sizeof(dlg);dlg.hInstance=GetModuleHandleW(nullptr);
+    dlg.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION;
+    dlg.dwCommonButtons=TDCBF_CANCEL_BUTTON;dlg.pszWindowTitle=Caption;
+    dlg.pszMainInstruction=L"找到多个 OBS，请选一个";
+    dlg.cButtons=static_cast<UINT>(buttons.size());dlg.pButtons=buttons.data();dlg.nDefaultButton=100;
+    int result=0;
+    if(FAILED(TaskDialogIndirect(&dlg,&result,nullptr,nullptr)))fail(L"无法打开 OBS 列表");
+    if(result==200)return browse_root(found[0].root);
+    return result>=100&&static_cast<size_t>(result-100)<count?found[size_t(result-100)].root:fs::path{};
+}
+unsigned confirm_target(const fs::path &path){
+    const TASKDIALOG_BUTTON buttons[]={{100,L"安装到此 OBS"},{101,L"更改安装位置"}};
+    const auto detail=path.wstring()+L"\n\n会备份旧插件文件，不改 OBS 场景和参考图。";
+    TASKDIALOGCONFIG dlg{};dlg.cbSize=sizeof(dlg);dlg.hInstance=GetModuleHandleW(nullptr);
+    dlg.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION;
+    dlg.dwCommonButtons=TDCBF_CANCEL_BUTTON;dlg.pszWindowTitle=Caption;
+    dlg.pszMainInstruction=L"确认 OBS 安装位置";dlg.pszContent=detail.c_str();
+    dlg.cButtons=2;dlg.pButtons=buttons;dlg.nDefaultButton=100;
+    int result=0;
+    if(FAILED(TaskDialogIndirect(&dlg,&result,nullptr,nullptr)))fail(L"无法显示安装位置");
+    return static_cast<unsigned>(result);
+}
+bool needs_write_permission(const fs::path &root,unsigned mask){
+    std::vector<fs::path> dirs{root};
+    for(const auto &item:Payload)if(item.component&mask){
+        const fs::path rel(item.path);
+        auto dir=inspect(root,rel).parent_path();
+        while(dir!=root&&!entry(dir,true))dir=dir.parent_path();
+        if(std::find(dirs.begin(),dirs.end(),dir)==dirs.end())dirs.push_back(std::move(dir));
+    }
+    for(const auto &dir:dirs){
+        Handle h{CreateFileW(dir.c_str(),FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                             nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr)};
+        if(h.v==INVALID_HANDLE_VALUE&&GetLastError()==ERROR_ACCESS_DENIED)return true;
+    }
+    return false;
+}
+bool elevated(){
+    HANDLE token=nullptr;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))winfail(L"无法读取安装权限");
+    Handle guard{token};TOKEN_ELEVATION e{};DWORD bytes=0;
+    if(!GetTokenInformation(token,TokenElevation,&e,sizeof(e),&bytes))winfail(L"无法检查安装权限");
+    return e.TokenIsElevated!=0;
+}
+int elevate_install(const fs::path &root,unsigned mask){
+    wchar_t exe[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,exe,32768);
+    if(!n||n>=32768)winfail(L"无法定位当前安装器");
+    auto path=root.wstring();
+    if(!path.empty()&&path.back()==L'\\')path+=L'\\';
+    const auto command=std::wstring(L"--target \"")+path+L"\" --component "+
+                      (mask==3?L"both":mask==1?L"camera":L"filter");
+    SHELLEXECUTEINFOW op{};op.cbSize=sizeof(op);op.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;
+    op.lpVerb=L"runas";op.lpFile=exe;op.lpParameters=command.c_str();op.nShow=SW_HIDE;
+    if(!ShellExecuteExW(&op)){
+        if(GetLastError()==ERROR_CANCELLED)fail(L"你取消了管理员授权，未安装。");
+        winfail(L"无法以所需权限继续安装");
+    }
+    Handle child{op.hProcess};
+    if(!child.v||WaitForSingleObject(child.v,INFINITE)!=WAIT_OBJECT_0)winfail(L"无法等待安装结果");
+    DWORD code=1;
+    if(!GetExitCodeProcess(child.v,&code)||code!=0)fail(L"安装未完成。请检查 OBS 是否已退出，或尝试选择可写的便携 OBS。");
+    return 0;
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     bool gui=true;
@@ -197,8 +377,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         fs::path chosen;unsigned mask=0;
         if(gui){
             mask=select_components();if(!mask)return 0;
-            chosen=select_root();if(chosen.empty())return 0;
+            chosen=choose_target(detect_obs());if(chosen.empty())return 0;
         }else{
+            if(argc==2&&std::wstring(argv.p[1])==L"--detect"){
+                for(const auto &candidate:detect_obs())
+                    std::cout<<candidate.root.u8string()<<'\t'<<fs::path(candidate.hint).u8string()<<'\n';
+                return 0;
+            }
             for(int i=1;i<argc;++i){
                 const std::wstring arg=argv.p[i];
                 if(arg==L"--target"&&i+1<argc&&chosen.empty())chosen=argv.p[++i];
@@ -210,11 +395,22 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             }
             if(chosen.empty()||!mask)return 2;
         }
-        const auto target=validate_root(chosen);
+        auto target=validate_root(chosen);
         if(gui){
-            const std::wstring msg=L"安装到：\n"+target.wstring()+
-                L"\n\n将备份已存在的织影文件；不改 OBS 场景、参考图或其他插件。是否继续？";
-            if(MessageBoxW(nullptr,msg.c_str(),Caption,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return 0;
+            for(;;){
+                const auto next=confirm_target(target);
+                if(next==100)break;
+                if(next!=101)return 0;
+                const auto alt=browse_root(target);
+                if(!alt.empty())target=validate_root(alt);
+            }
+            no_obs_process();
+            if(needs_write_permission(target,mask)&&!elevated()){
+                const auto rc=elevate_install(target,mask);
+                MessageBoxW(nullptr,L"安装完成。重新打开 OBS 即可使用。旧插件文件位于 OBS 根目录的 KeyWeave-backups。",
+                            Caption,MB_OK|MB_ICONINFORMATION);
+                return rc;
+            }
         }
         const auto backup=install(target,mask);
         if(gui){
