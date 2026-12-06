@@ -13,7 +13,7 @@ $programFiles=[Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 $vs=& "$programFiles\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if(!$vs){throw 'MSVC x64 build tools not found'}
 $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-$exe=Join-Path $dest 'KeyWeave-Setup-1.0.1-Win64.exe'
+$exe=Join-Path $dest 'KeyWeave-Setup-1.1.0-Win64.exe'
 Push-Location -LiteralPath $work
 try {
     & $env:ComSpec /d /c ('call "'+$vc+'" >nul && rc /nologo /fo payload.res payload.rc && cl /nologo /W4 /std:c++17 /O2 /EHsc /MT /utf-8 /D UNICODE /D _UNICODE /I . "'+$root+'\setup.cpp" payload.res /Fe:"'+$exe+'" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib shell32.lib ole32.lib comctl32.lib cabinet.lib uuid.lib advapi32.lib')

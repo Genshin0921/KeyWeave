@@ -29,7 +29,7 @@ namespace fs=std::filesystem;
 struct GraphicsLock { GraphicsLock(){obs_enter_graphics();} ~GraphicsLock(){obs_leave_graphics();} };
 struct Plate { std::vector<float> colors; int support=0; };
 constexpr const char *CalibrationButton="capture_green_reference";
-constexpr const char *ReadyMessage="Place only the green screen in view, then capture a reference.";
+constexpr const char *ReadyMessage="请先让绿幕充满画面，再生成参考图。";
 struct Filter {
     explicit Filter(obs_source_t *s):self(s){}
     obs_source_t *self;
@@ -111,8 +111,8 @@ void update(void *ptr,obs_data_t *settings) {
     } catch(const std::exception &e) {
         pixels.clear();problem=e.what();
     }
-    if(!path.empty())set_status(f,pixels.empty()?"Imported reference is invalid.":"Using imported reference; clear the path to calibrate.");
-    else set_status(f,pixels.empty()?ReadyMessage:"Stored calibration loaded.");
+    if(!path.empty())set_status(f,pixels.empty()?"导入的参考图无效。":"正在使用导入的参考图；请先清除路径再校准。");
+    else set_status(f,pixels.empty()?ReadyMessage:"已载入保存的校准参考图。");
     f.pending=std::move(pixels);f.refProblem=std::move(problem);f.dirty=true;
 }
 void *create(obs_data_t *s,obs_source_t *source) {
@@ -131,7 +131,7 @@ bool request_calibration(obs_properties_t *,obs_property_t *,void *ptr) {
     if(!f.importPath.empty()||f.generated.empty()||f.capturePending||f.solve.valid()||f.save.valid())return false;
     f.capturePending=true;f.requestedTick=obs_get_video_frame_time();f.jobRevision=f.revision;
     f.captureDeadline=Clock::now()+std::chrono::seconds(8);
-    set_status(f,"Waiting for a green-screen frame...");
+    set_status(f,"正在等待绿幕画面……");
     return true;
 }
 void tick(void *ptr,float) {
@@ -140,7 +140,7 @@ void tick(void *ptr,float) {
     {
         std::lock_guard<std::mutex> lock(f.mutex);
         if(f.capturePending&&Clock::now()>=f.captureDeadline){
-            f.capturePending=false;set_status(f,"No supported video frame arrived; previous reference kept.");
+            f.capturePending=false;set_status(f,"没有收到支持的画面格式，已保留原参考图。");
         }
         std::swap(refresh,f.refreshStatus);
     }
@@ -149,11 +149,11 @@ void tick(void *ptr,float) {
 }
 obs_properties_t *properties(void *ptr) {
     auto *p=obs_properties_create();
-    auto *r=obs_properties_add_path(p,"reference_file","Reference file (1080 × 1920 RGBA32F)",
-                                    OBS_PATH_FILE,"Reference data (*.data *.rgba32f);;All files (*.*)",nullptr);
-    obs_property_set_long_description(r,"Import an unscaled classic green-screen reference. The filter passes the original video through without a usable reference.");
-    auto *button=obs_properties_add_button(p,CalibrationButton,"One-click calibration (green screen)",request_calibration);
-    obs_property_set_long_description(button,"With only the green screen in view, sample the input before any KeyWeave keying. A failed sample leaves the old calibration in place.");
+    auto *r=obs_properties_add_path(p,"reference_file","参考图文件（1080×1920 RGBA32F）",
+                                    OBS_PATH_FILE,"参考图文件 (*.data *.rgba32f);;所有文件 (*.*)",nullptr);
+    obs_property_set_long_description(r,"导入原尺寸的绿幕参考图。如果没有可用参考图，滤镜会直接输出原始画面。");
+    auto *button=obs_properties_add_button(p,CalibrationButton,"一键校准（绿幕）",request_calibration);
+    obs_property_set_long_description(button,"让绿幕充满画面后采样。校准失败时保留之前的参考图。");
     if(ptr){
         auto &f=*static_cast<Filter *>(ptr);
         std::lock_guard<std::mutex> lock(f.mutex);
@@ -239,7 +239,8 @@ void clear_staging(Filter &f) {
     }
 }
 void failure(Filter &f,const std::exception &e) {
-    set_status(f,std::string("Failed; previous reference kept: ")+e.what());
+    blog(LOG_WARNING,"[cyanmirror-filter] calibration failed: %s",e.what());
+    set_status(f,"校准失败，已保留原参考图。详情见 OBS 日志。");
 }
 void start_calibration(Filter &f,gs_texture_t *image) {
     f.capturePending=false;
@@ -250,7 +251,7 @@ void start_calibration(Filter &f,gs_texture_t *image) {
             plate.colors=empty_calibration::generate(pixels,&plate.support);
             return plate;
         });
-        set_status(f,"Calculating the reference...");
+        set_status(f,"正在计算参考图……");
     } catch(const std::exception &e){failure(f,e);}
 }
 void poll_calibration(Filter &f) {
@@ -273,7 +274,7 @@ void poll_calibration(Filter &f) {
             f.save=std::async(std::launch::async,[path=f.staging,pixels=std::move(plate.colors)] {
                 empty_calibration::save(path,pixels);
             });
-            set_status(f,"Saving the reference...");
+            set_status(f,"正在保存参考图……");
         } catch(const std::exception &e){
             clear_staging(f);
             if(selected)failure(f,e);else f.refreshStatus=true;
@@ -292,7 +293,7 @@ void poll_calibration(Filter &f) {
                 f.result=nullptr;f.frame=UINT64_MAX;f.denoise.reset();
                 f.activeLogged=false;f.bypassLogged=false;f.failed=false;
                 f.refProblem.clear();
-                set_status(f,"Calibration saved. Fill support: "+std::to_string(f.stagedSupport)+".");
+                set_status(f,"参考图已保存。填补范围："+std::to_string(f.stagedSupport)+".");
             } else f.refreshStatus=true;
         } catch(const std::exception &e){if(selected)failure(f,e);else f.refreshStatus=true;}
         clear_staging(f);

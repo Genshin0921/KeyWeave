@@ -234,7 +234,7 @@ fs::path install(const fs::path &root,unsigned mask){
             changes.push_back(std::move(c));
         }
         std::ofstream listing(job/L"manifest.tsv",std::ios::binary);
-        listing<<"KeyWeave 1.0.1\nprevious-file\trelative-path\n";
+        listing<<"KeyWeave 1.1.0\nprevious-file\trelative-path\n";
         for(const auto &f:changes)listing<<(f.existed?"restore from previous/":"new file")<<'\t'<<f.rel.generic_u8string()<<'\n';
         listing.close();
         if(!listing)fail(L"无法保存回滚清单");

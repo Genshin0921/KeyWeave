@@ -15,6 +15,9 @@
 #include <future>
 #include <chrono>
 #include "empty_calibration.h"
+#ifdef KEYWEAVE_OBS_DOCK
+#include "keyweave_dock.h"
+#endif
 #ifdef CYANMIRROR_EXPERIMENTAL_FUSED
 #include "fused_gpu.hpp"
 #include <callback/proc.h>
@@ -37,7 +40,7 @@ struct Camera {
     std::mutex mutex;
     bool dirty=true, green=true, spill=true;
     uint32_t rw=1080,rh=1920;
-    std::string refPath;
+    std::string refPath, captureSettingsJson;
     float red=.7f,other=.7f,black=.05f,white=.95f,refGain=.9f;
     float spillRed=.65f,spillOther=.5f,neutral=.3f,saturation=2,gamma=3,gain=2;
     float multiply[3]={1,1,1};
@@ -62,7 +65,7 @@ struct Camera {
     std::future<int> calibrationJob;
     bool calibrationPending=false;
     std::chrono::steady_clock::time_point calibrationDeadline{};
-    std::string calibrationStatus="Capture the visible green or blue screen. Gaps behind the foreground can be filled.";
+    std::string calibrationStatus="让绿幕或蓝幕尽量充满画面，再生成参考图。";
 };
 
 static std::filesystem::path generated_path(obs_source_t *source,bool green) {
@@ -82,14 +85,14 @@ static bool request_calibration(obs_properties_t *,obs_property_t *,void *v) {
     auto *c=static_cast<Camera*>(v);
     std::lock_guard<std::mutex> lock(c->mutex);
     if(c->calibrationJob.valid()||c->calibrationPending)return false;
-    if(!c->refPath.empty())c->calibrationStatus="Clear the imported reference before generating a camera reference.";
-    else if(c->generatedReference.empty())c->calibrationStatus="No per-source calibration path is available.";
+    if(!c->refPath.empty())c->calibrationStatus="请先清除已导入的参考图，再从摄像头生成参考图。";
+    else if(c->generatedReference.empty())c->calibrationStatus="当前摄像头来源没有可用的校准保存位置。";
     else if(c->rw!=empty_calibration::width||c->rh!=empty_calibration::height)
-        c->calibrationStatus="Calibration currently requires a 1080x1920 camera frame.";
+        c->calibrationStatus="校准需要 1080×1920 的摄像头画面。";
     else {
         c->calibrationPending=true;
         c->calibrationDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-        c->calibrationStatus="Waiting for a fresh camera frame.";
+        c->calibrationStatus="正在等待摄像头的新画面。";
     }
     blog(LOG_INFO,"[classic-camera] calibration: %s",c->calibrationStatus.c_str());
     return true;
@@ -98,19 +101,19 @@ static bool request_calibration(obs_properties_t *,obs_property_t *,void *v) {
 static void poll_calibration(Camera *c) {
     if(c->calibrationPending&&std::chrono::steady_clock::now()>=c->calibrationDeadline) {
         c->calibrationPending=false;
-        c->calibrationStatus="No new camera frame reached the calibration button.";
+        c->calibrationStatus="未收到新的摄像头画面。请确认来源可见且正在采集。";
         blog(LOG_WARNING,"[classic-camera] calibration: %s",c->calibrationStatus.c_str());
     }
     if(!c->calibrationJob.valid()||c->calibrationJob.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
     try {
         const int support=c->calibrationJob.get();
-        c->calibrationStatus="Saved the generated reference. Fill support: "+std::to_string(support)+".";
+        c->calibrationStatus="参考图已保存。填补范围："+std::to_string(support)+".";
         if(c->refPath.empty()&&c->calibrationJobPath==c->generatedReference) {
             c->dirty=true;c->resetDenoise=true;c->loggedStatus=false;
         }
         blog(LOG_INFO,"[classic-camera] calibration saved: %s (fill support=%d)",c->calibrationJobPath.u8string().c_str(),support);
     } catch(const std::exception &e) {
-        c->calibrationStatus=e.what();
+        c->calibrationStatus="未能生成参考图，原参考图保持不变。请检查画面或 OBS 日志。";
         blog(LOG_WARNING,"[classic-camera] calibration rejected: %s",c->calibrationStatus.c_str());
     }
 }
@@ -121,7 +124,7 @@ static void capture_for_calibration(Camera *c,const obs_source_frame &frame) {
     constexpr size_t stride=empty_calibration::width*4;
     if(!c->refPath.empty()||frame.width!=empty_calibration::width||frame.height!=empty_calibration::height||
        frame.format!=VIDEO_FORMAT_BGRX||frame.linesize[0]<stride||!frame.data[0]) {
-        c->calibrationStatus="Calibration needs a fresh 1080x1920 SDR BGRX frame without an imported reference.";
+        c->calibrationStatus="校准需要新的 1080×1920 SDR BGRX 画面，且不能同时使用已导入的参考图。";
         blog(LOG_WARNING,"[classic-camera] calibration rejected: %s",c->calibrationStatus.c_str());
         return;
     }
@@ -140,10 +143,10 @@ static void capture_for_calibration(Camera *c,const obs_source_frame &frame) {
             empty_calibration::save(path,empty_calibration::generate(bytes,&support,screen));
             return support;
         });
-        c->calibrationStatus="Generating the screen reference in the background.";
+        c->calibrationStatus="正在生成幕布参考图。";
         blog(LOG_INFO,"[classic-camera] calibration captured: 1080x1920 BGRX flip=%d",int(frame.flip));
     } catch(const std::exception &e) {
-        c->calibrationStatus=e.what();
+        c->calibrationStatus="未能生成参考图，原参考图保持不变。请检查画面或 OBS 日志。";
         blog(LOG_WARNING,"[classic-camera] calibration failed to start: %s",e.what());
     }
 }
@@ -201,47 +204,120 @@ static bool prepare(Camera *c) {
     return c->input&&c->keyed&&c->reference;
 }
 
+static void key_defaults(obs_data_t *s);
+static obs_properties_t *key_schema();
+
+#ifdef KEYWEAVE_OBS_DOCK
+// Serialize UI edits and the libobs deferred update with respect to the stored object.
+static std::mutex tuningMutex;
+static obs_data_t *stored_tuning(obs_source_t *source) {
+    OBSDataAutoRelease storage=obs_source_get_private_settings(source);
+    return obs_data_get_obj(storage,"keyweave_camera");
+}
+
+static void initialize_tuning(obs_source_t *source,obs_data_t *legacySettings) {
+    std::lock_guard<std::mutex> guard(tuningMutex);
+    OBSDataAutoRelease storage=obs_source_get_private_settings(source);
+    OBSDataAutoRelease existing=obs_data_get_obj(storage,"keyweave_camera");
+    if(existing) {key_defaults(existing);return;}
+    OBSDataAutoRelease key=obs_data_create();
+    obs_data_apply(key,legacySettings);
+    OBSDataAutoRelease legacy=obs_data_create();
+    obs_data_apply(legacy,key);
+    auto *schema=key_schema();
+    for(obs_data_item_t *item=obs_data_first(legacy);item;obs_data_item_next(&item)) {
+        const char *name=obs_data_item_get_name(item);
+        if(!obs_properties_get(schema,name))obs_data_erase(key,name);
+    }
+    obs_properties_destroy(schema);
+    key_defaults(key);
+    obs_data_set_obj(storage,"keyweave_camera",key);
+}
+
+obs_data_t *keyweave_camera_settings(obs_source_t *source) {
+    std::lock_guard<std::mutex> guard(tuningMutex);
+    OBSDataAutoRelease stored=stored_tuning(source);
+    if(!stored)return nullptr;
+    auto *snapshot=obs_data_create();
+    obs_data_apply(snapshot,stored);
+    key_defaults(snapshot);
+    return snapshot;
+}
+
+void keyweave_camera_apply(obs_source_t *source,obs_data_t *patch) {
+    {
+        std::lock_guard<std::mutex> guard(tuningMutex);
+        OBSDataAutoRelease storage=obs_source_get_private_settings(source);
+        OBSDataAutoRelease key=obs_data_get_obj(storage,"keyweave_camera");
+        if(!key)return;
+        // Scene duplication can share a nested object until the first edit.
+        OBSDataAutoRelease next=obs_data_create();
+        obs_data_apply(next,key);
+        obs_data_apply(next,patch);
+        obs_data_set_obj(storage,"keyweave_camera",next);
+    }
+    obs_source_update(source,nullptr);
+}
+
+std::string keyweave_camera_status(obs_source_t *source) {
+    auto *c=static_cast<Camera*>(obs_obj_get_data(source));
+    if(!c)return "摄像头尚未初始化。";
+    std::lock_guard<std::mutex> lock(c->mutex);
+    return c->calibrationStatus;
+}
+
+void keyweave_camera_calibrate(obs_source_t *source) {
+    request_calibration(nullptr,nullptr,obs_obj_get_data(source));
+}
+#endif
+
 static void update(void *v,obs_data_t *settings) {
     auto *c=static_cast<Camera*>(v);
     std::lock_guard<std::mutex> lock(c->mutex);
-    c->refPath=obs_data_get_string(settings,"reference_f32");
-    c->rw=uint32_t(obs_data_get_int(settings,"reference_width"));
-    c->rh=uint32_t(obs_data_get_int(settings,"reference_height"));
-    c->refGain=float(obs_data_get_double(settings,"reference_gain"));
-    c->red=float(obs_data_get_double(settings,"red_weight"));
-    c->other=float(obs_data_get_double(settings,"other_weight"));
-    c->black=float(obs_data_get_double(settings,"clip_black"));
-    c->white=float(obs_data_get_double(settings,"clip_white"));
-    const bool green=!obs_data_get_bool(settings,"blue_screen");
+#ifdef KEYWEAVE_OBS_DOCK
+    OBSDataAutoRelease key=keyweave_camera_settings(c->self);
+    obs_data_t *tuning=key ? key.Get() : settings;
+#else
+    obs_data_t *tuning=settings;
+#endif
+    c->refPath=obs_data_get_string(tuning,"reference_f32");
+    c->rw=uint32_t(obs_data_get_int(tuning,"reference_width"));
+    c->rh=uint32_t(obs_data_get_int(tuning,"reference_height"));
+    c->refGain=float(obs_data_get_double(tuning,"reference_gain"));
+    c->red=float(obs_data_get_double(tuning,"red_weight"));
+    c->other=float(obs_data_get_double(tuning,"other_weight"));
+    c->black=float(obs_data_get_double(tuning,"clip_black"));
+    c->white=float(obs_data_get_double(tuning,"clip_white"));
+    const bool green=!obs_data_get_bool(tuning,"blue_screen");
     if(c->green!=green||c->generatedReference.empty()) {
         if(c->calibrationPending) {
             c->calibrationPending=false;
-            c->calibrationStatus="Screen color changed. Capture a new reference in this mode.";
+            c->calibrationStatus="幕布颜色已更改，请为当前颜色重新生成参考图。";
         }
         c->generatedReference=generated_path(c->self,green);
     }
     c->green=green;
-    c->spill=!obs_data_get_bool(settings,"disable_spill");
-    c->spillRed=float(obs_data_get_double(settings,"spill_red_weight"));
-    c->spillOther=float(obs_data_get_double(settings,"spill_blue_weight"));
-    c->neutral=float(obs_data_get_double(settings,"constants"));
-    c->saturation=float(obs_data_get_double(settings,"saturation"));
-    c->gamma=float(obs_data_get_double(settings,"gamma"));
-    c->gain=float(obs_data_get_double(settings,"gain"));
-    c->multiply[0]=float(obs_data_get_double(settings,"multiply_red"));
-    c->multiply[1]=float(obs_data_get_double(settings,"multiply_green"));
-    c->multiply[2]=float(obs_data_get_double(settings,"multiply_blue"));
-    c->subtract=obs_data_get_bool(settings,"enable_ss");
-    c->protectOpaque=obs_data_get_bool(settings,"spillAlphaCtrlLevel");
-    c->edges=obs_data_get_bool(settings,"edge_enabled");
-    c->edgeUnpremulti=obs_data_get_bool(settings,"edge_unpremultiply");
-    c->edgeRed=float(obs_data_get_double(settings,"edge_red_weight"));
-    c->edgeOther=float(obs_data_get_double(settings,"edge_other_weight"));
-    c->edgeBlack=float(obs_data_get_double(settings,"edge_clip_black"));
-    c->edgeWhite=float(obs_data_get_double(settings,"edge_clip_white"));
-    c->denoiseEnabled=obs_data_get_bool(settings,"denoise_enabled");
+    c->spill=!obs_data_get_bool(tuning,"disable_spill");
+    c->spillRed=float(obs_data_get_double(tuning,"spill_red_weight"));
+    c->spillOther=float(obs_data_get_double(tuning,"spill_blue_weight"));
+    c->neutral=float(obs_data_get_double(tuning,"constants"));
+    c->saturation=float(obs_data_get_double(tuning,"saturation"));
+    c->gamma=float(obs_data_get_double(tuning,"gamma"));
+    c->gain=float(obs_data_get_double(tuning,"gain"));
+    c->multiply[0]=float(obs_data_get_double(tuning,"multiply_red"));
+    c->multiply[1]=float(obs_data_get_double(tuning,"multiply_green"));
+    c->multiply[2]=float(obs_data_get_double(tuning,"multiply_blue"));
+    c->subtract=obs_data_get_bool(tuning,"enable_ss");
+    c->protectOpaque=obs_data_get_bool(tuning,"spillAlphaCtrlLevel");
+    c->edges=obs_data_get_bool(tuning,"edge_enabled");
+    c->edgeUnpremulti=obs_data_get_bool(tuning,"edge_unpremultiply");
+    c->edgeRed=float(obs_data_get_double(tuning,"edge_red_weight"));
+    c->edgeOther=float(obs_data_get_double(tuning,"edge_other_weight"));
+    c->edgeBlack=float(obs_data_get_double(tuning,"edge_clip_black"));
+    c->edgeWhite=float(obs_data_get_double(tuning,"edge_clip_white"));
+    c->denoiseEnabled=obs_data_get_bool(tuning,"denoise_enabled");
 #ifdef CYANMIRROR_EXPERIMENTAL_FUSED
-    c->fusedRequested=obs_data_get_bool(settings,"professional_fused");
+    c->fusedRequested=obs_data_get_bool(tuning,"professional_fused");
     c->fusedFailed=false;
 #endif
     // Keep the last good presentation while waiting for a fresh frame. Settings
@@ -249,7 +325,26 @@ static void update(void *v,obs_data_t *settings) {
     c->resetDenoise=true;c->denoiseFailed=false;c->lastFrameTime=UINT64_MAX;
     c->dirty=true;
     c->loggedStatus=false;
-    if(c->capture)obs_source_update(c->capture,settings);
+    if(c->capture) {
+#ifdef KEYWEAVE_OBS_DOCK
+        // Dock edits must not reconfigure the DirectShow device. Exclude legacy
+        // tuning keys that are still present in older scene collections.
+        OBSDataAutoRelease device=obs_data_create();
+        obs_data_apply(device,settings);
+        auto *schema=key_schema();
+        for(auto *p=obs_properties_first(schema);p;obs_property_next(&p))
+            obs_data_erase(device,obs_property_name(p));
+        obs_properties_destroy(schema);
+        const std::string json=obs_data_get_json(device);
+        if(c->captureSettingsJson!=json) {
+            c->captureSettingsJson=json;
+            // Same public settings as the native properties dialog, including defaults.
+            obs_source_update(c->capture,settings);
+        }
+#else
+        obs_source_update(c->capture,settings);
+#endif
+    }
 }
 
 static void *create(obs_data_t *settings,obs_source_t *source) {
@@ -268,6 +363,9 @@ static void *create(obs_data_t *settings,obs_source_t *source) {
             calldata_set_int(args,"duplicate",camera->duplicateReuses);
             calldata_set_int(args,"stale",camera->staleReuses);
         },c);
+#endif
+#ifdef KEYWEAVE_OBS_DOCK
+    initialize_tuning(source,settings);
 #endif
     update(c,settings);return c;
 }
@@ -527,6 +625,9 @@ static void defaults(obs_data_t *s) {
     obs_data_set_default_int(s,"frame_interval",333333);obs_data_set_default_bool(s,"active",true);
 #endif
     obs_data_set_default_string(s,"color_space","709");obs_data_set_default_string(s,"color_range","partial");
+    key_defaults(s);
+}
+static void key_defaults(obs_data_t *s) {
     obs_data_set_default_int(s,"reference_width",1080);obs_data_set_default_int(s,"reference_height",1920);
     obs_data_set_default_double(s,"reference_gain",.9);obs_data_set_default_double(s,"red_weight",.7);
     obs_data_set_default_double(s,"other_weight",.7);obs_data_set_default_double(s,"clip_black",.05);
@@ -550,48 +651,87 @@ static void defaults(obs_data_t *s) {
 #endif
 #endif
 }
-static obs_properties_t *properties(void *v) {
-    auto*c=static_cast<Camera*>(v);
-    auto*p=c&&c->capture?obs_source_properties(c->capture):nullptr;
-    if(!p)p=obs_properties_create();
-    obs_properties_add_text(p,"bootstrap_status","Classic GPU denoise + core + edges. Green/blue calibration: 1080x1920 SDR BGRX.",OBS_TEXT_INFO);
+static obs_properties_t *add_key_properties(obs_properties_t *p) {
 #ifdef CYANMIRROR_EXPERIMENTAL_FUSED
-    obs_properties_add_bool(p,"professional_fused","Professional / Fused (experimental; default green 1080x1920 SDR only)");
+    obs_properties_add_bool(p,"professional_fused","专业融合模式（实验性）");
 #endif
+    obs_properties_add_bool(p,"denoise_enabled","启用 GPU 时域降噪");
+    obs_properties_add_path(p,"reference_f32","导入参考图（优先使用）",OBS_PATH_FILE,"参考图文件 (*.data *.raw *.rgba32f);;所有文件 (*.*)",nullptr);
+    obs_properties_add_int(p,"reference_width","参考图宽度",1,8192,1);
+    obs_properties_add_int(p,"reference_height","参考图高度",1,8192,1);
+    obs_properties_add_float(p,"reference_gain","参考图 RGB 增益",0,2,.01);
+    obs_properties_add_float(p,"red_weight","红色通道权重",0,1,.01);
+    obs_properties_add_float(p,"other_weight","蓝色／绿色通道权重",0,1,.01);
+    obs_properties_add_float(p,"clip_black","遮罩黑点",0,1,.01);
+    obs_properties_add_float(p,"clip_white","遮罩白点",0,1,.01);
+    obs_properties_add_bool(p,"blue_screen","使用蓝幕（不勾选为绿幕）");obs_properties_add_bool(p,"disable_spill","关闭溢色抑制");
+    obs_properties_add_float(p,"spill_red_weight","溢色红色权重",0,1,.01);
+    obs_properties_add_float(p,"spill_blue_weight","溢色蓝色／绿色权重",0,1,.01);
+    obs_properties_add_float(p,"constants","溢色中和量",0,2,.01);
+    obs_properties_add_float(p,"saturation","溢色饱和度",0,4,.01);
+    obs_properties_add_float(p,"gamma","溢色伽马",.01,8,.01);
+    obs_properties_add_float(p,"gain","溢色增益",0,8,.01);
+    obs_properties_add_float(p,"multiply_red","红色通道倍率",0,4,.01);
+    obs_properties_add_float(p,"multiply_green","绿色通道倍率",0,4,.01);
+    obs_properties_add_float(p,"multiply_blue","蓝色通道倍率",0,4,.01);
+    obs_properties_add_bool(p,"enable_ss","减去参考图 RGB");
+    obs_properties_add_bool(p,"spillAlphaCtrlLevel","保护完全不透明区域的颜色");
+    obs_properties_add_bool(p,"edge_enabled","启用边缘细化");
+    obs_properties_add_bool(p,"edge_unpremultiply","边缘去除预乘 Alpha");
+    obs_properties_add_float(p,"edge_red_weight","边缘红色权重",0,1,.01);
+    obs_properties_add_float(p,"edge_other_weight","边缘蓝色／绿色权重",0,1,.01);
+    obs_properties_add_float(p,"edge_clip_black","边缘遮罩黑点",0,1,.01);
+    obs_properties_add_float(p,"edge_clip_white","边缘遮罩白点",0,1,.01);
+    return p;
+}
+static obs_properties_t *key_schema() {return add_key_properties(obs_properties_create());}
+
+#ifdef KEYWEAVE_OBS_DOCK
+obs_properties_t *keyweave_camera_schema() {return key_schema();}
+
+// libobs passes the parent source's data to a property button. Invoke native
+// callbacks through the private DirectShow child, never with a Camera pointer.
+static bool native_button(obs_properties_t *,obs_property_t *button,void *v) {
+    auto *c=static_cast<Camera*>(v);
+    if(!c||!c->capture)return false;
+    const char *key=obs_property_name(button);
+    auto *native=obs_source_properties(c->capture);
+    auto *p=native?obs_properties_get(native,key):nullptr;
+    const bool refresh=p&&obs_property_button_clicked(p,c->capture);
+    if(p&&std::strcmp(key,"activate")==0) {
+        OBSDataAutoRelease device=obs_source_get_settings(c->capture);
+        OBSDataAutoRelease parent=obs_source_get_settings(c->self);
+        obs_data_set_bool(parent,"active",obs_data_get_bool(device,"active"));
+        obs_property_set_description(button,obs_property_description(p));
+    }
+    if(native)obs_properties_destroy(native);
+    return refresh;
+}
+#endif
+
+static obs_properties_t *properties(void *v) {
+    auto *c=static_cast<Camera*>(v);
+    auto *p=c&&c->capture?obs_source_properties(c->capture):obs_properties_create();
+#ifdef KEYWEAVE_OBS_DOCK
+    for(const char *name:{"activate","video_config","xbar_config"}) {
+        if(auto *original=obs_properties_get(p,name)) {
+            const std::string label=std::strcmp(name,"xbar_config")==0 ?
+                "配置采集输入切换" : obs_property_description(original);
+            obs_properties_remove_by_name(p,name);
+            obs_properties_add_button(p,name,label.c_str(),native_button);
+        }
+    }
+    return p;
+#else
     if(c) {
         std::lock_guard<std::mutex> lock(c->mutex);
         obs_properties_add_text(p,"calibration_status",c->calibrationStatus.c_str(),OBS_TEXT_INFO);
     }
-    obs_properties_add_button(p,"capture_empty_reference","Capture and save screen reference",request_calibration);
-    obs_properties_add_bool(p,"denoise_enabled","GPU temporal denoise, observed parameters 2/2/6");
-    obs_properties_add_path(p,"reference_f32","Optional imported reference (overrides saved calibration)",OBS_PATH_FILE,"Raw reference (*.data *.raw *.rgba32f);;All files (*.*)",nullptr);
-    obs_properties_add_int(p,"reference_width","Reference width",1,8192,1);
-    obs_properties_add_int(p,"reference_height","Reference height",1,8192,1);
-    obs_properties_add_float(p,"reference_gain","Reference RGB gain",0,2,.01);
-    obs_properties_add_float(p,"red_weight","Red weight",0,1,.01);
-    obs_properties_add_float(p,"other_weight","Blue/green weight",0,1,.01);
-    obs_properties_add_float(p,"clip_black","Clip black",0,1,.01);
-    obs_properties_add_float(p,"clip_white","Clip white",0,1,.01);
-    obs_properties_add_bool(p,"blue_screen","Blue screen");obs_properties_add_bool(p,"disable_spill","Disable spill");
-    obs_properties_add_float(p,"spill_red_weight","Spill red weight",0,1,.01);
-    obs_properties_add_float(p,"spill_blue_weight","Spill other weight",0,1,.01);
-    obs_properties_add_float(p,"constants","Spill neutral constants",0,2,.01);
-    obs_properties_add_float(p,"saturation","Spill saturation",0,4,.01);
-    obs_properties_add_float(p,"gamma","Spill gamma",.01,8,.01);
-    obs_properties_add_float(p,"gain","Spill gain",0,8,.01);
-    obs_properties_add_float(p,"multiply_red","Multiply red",0,4,.01);
-    obs_properties_add_float(p,"multiply_green","Multiply green",0,4,.01);
-    obs_properties_add_float(p,"multiply_blue","Multiply blue",0,4,.01);
-    obs_properties_add_bool(p,"enable_ss","Subtract reference RGB");
-    obs_properties_add_bool(p,"spillAlphaCtrlLevel","Protect fully opaque RGB from spill");
-    obs_properties_add_bool(p,"edge_enabled","Recovered 1080p edgeScale=2 path");
-    obs_properties_add_bool(p,"edge_unpremultiply","Edge: unpremultiply before alpha multiplication");
-    obs_properties_add_float(p,"edge_red_weight","Edge red weight",0,1,.01);
-    obs_properties_add_float(p,"edge_other_weight","Edge other weight",0,1,.01);
-    obs_properties_add_float(p,"edge_clip_black","Edge clip black",0,1,.01);
-    obs_properties_add_float(p,"edge_clip_white","Edge clip white",0,1,.01);
-    return p;
+    obs_properties_add_button(p,"capture_empty_reference","生成并保存幕布参考图",request_calibration);
+    return add_key_properties(p);
+#endif
 }
+
 MODULE_EXPORT bool obs_module_load(void) {
 #ifdef CYANMIRROR_FUSED_PREVIEW_PACKAGE
     obs_source_info i{};i.id="cyanmirror_fused_camera_preview";i.type=OBS_SOURCE_TYPE_INPUT;
@@ -602,7 +742,23 @@ MODULE_EXPORT bool obs_module_load(void) {
 #endif
     i.output_flags=OBS_SOURCE_VIDEO|OBS_SOURCE_CUSTOM_DRAW|OBS_SOURCE_SRGB;
     i.create=create;i.destroy=destroy;i.update=update;i.get_defaults=defaults;i.get_properties=properties;
+#ifdef KEYWEAVE_OBS_DOCK
+    // libobs restores private_settings after create(), before its load callback.
+    i.load=[](void *v,obs_data_t *settings) {
+        auto *c=static_cast<Camera*>(v);
+        initialize_tuning(c->self,settings);
+        obs_source_update(c->self,nullptr);
+    };
+#endif
     i.get_width=width;i.get_height=height;i.video_render=render;
     i.enum_active_sources=enumerate;
-    obs_register_source(&i);return true;
+    obs_register_source(&i);
+#ifdef KEYWEAVE_OBS_DOCK
+    keyweave_register_dock(i.id);
+#endif
+    return true;
 }
+
+#ifdef KEYWEAVE_OBS_DOCK
+MODULE_EXPORT void obs_module_unload(void) { keyweave_remove_dock(); }
+#endif
