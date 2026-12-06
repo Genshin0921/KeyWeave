@@ -22,14 +22,3 @@ $Headers = 'C:\src\obs-studio-30.0.2\libobs'
 两个模块各自的 build 目录包含 DLL 和数据资源，详见 [安装和回滚](docs/INSTALL-ROLLBACK.zh-CN.md)。构建只从 OBS 公共接口生成导入库，不加载原版插件。
 
 发布内容不包含 Fused 预览、第三方二进制、个人 OBS 配置、媒体、参考图或调试转储。
-
-
-## Windows 安装器
-
-从 [dist 目录](dist/) 下载 **KeyWeave-Setup-1.0.0-Win64.exe**。先退出 OBS；在安装器里选择摄像头、滤镜或两者，并选择含 bin/64bit/obs64.exe 的 OBS 根目录。它是本项目构建的未签名离线安装器；不附带 OBS 本体、第三方 SDK 或媒体。
-
-从源码重新构建：先按上面的命令编译两个模块，再运行：
-
-~~~powershell
-.\installer\build.ps1 -CameraBuild .\obs_camera\build -FilterBuild .\obs_filter\build -OutputDirectory .\build-setup
-~~~
