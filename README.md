@@ -2,7 +2,7 @@
 
 同一套经典抠像有两个入口。**二选一，不叠加抠像**：
 
-- **织影摄像头（KeyWeave Camera）**：新增独立的摄像头来源。适合直接接 DY VCAM，让插件负责采集和抠像。
+- **织影摄像头（KeyWeave Camera）**：新增独立的摄像头来源。适合直接接摄像头，让插件负责采集和抠像。
 - **织影抠像滤镜（KeyWeave Filter）**：作为效果滤镜挂在已有视频来源上。支持一键生成参考图和手动导入。
 
 验收范围为 Windows x64、OBS 30.0.2、Direct3D 11、1080×1920、SDR 绿幕和 60 fps，不等于原版所有模式的复刻。
@@ -33,5 +33,3 @@ $Headers = 'C:\src\obs-studio-30.0.2\libobs'
 ~~~powershell
 .\installer\build.ps1 -CameraBuild .\obs_camera\build -FilterBuild .\obs_filter\build -OutputDirectory .\build-setup
 ~~~
-
-从旧 CyanMirror 升级不需要删除旧来源。显示名称已改，底层来源 ID、模块文件名和参考图位置刻意保留。用户自己给现有 OBS 来源起的名字不会被覆盖。
