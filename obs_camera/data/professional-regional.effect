@@ -1,0 +1,163 @@
+uniform float4x4 ViewProj;
+uniform texture2d inputKeyed;
+uniform texture2d inputRaw;
+uniform texture2d screenPlate;
+uniform float4 color0;
+uniform float4 color1;
+uniform float4 color2;
+
+uniform float4 tolerance0;
+uniform float4 tolerance1;
+uniform float4 tolerance2;
+
+uniform float4 region;    // enabled, show mask, feather, vertex count
+uniform float4 localKey;
+uniform float4 headKey;
+
+uniform float4 head;      // center and radii
+uniform float4 headView;  // feather, confidence, outline, mask
+uniform float4 headMode;  // despill, retain edge
+uniform float4 pts0;
+uniform float4 pts1;
+uniform float4 pts2;
+uniform float4 pts3;
+uniform float4 pts4;
+uniform float4 pts5;
+uniform float4 pts6;
+uniform float4 pts7;
+uniform float4 pts8;
+uniform float4 pts9;
+uniform float4 pts10;
+uniform float4 pts11;
+
+sampler_state PointClamp {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+sampler_state LinearClamp {
+    Filter = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+struct V {float4 pos : POSITION;float2 uv : TEXCOORD0;};
+V VSDefault(V v){v.pos=mul(float4(v.pos.xyz,1),ViewProj);return v;}
+float2 vertexAt(int n) {
+    if(n==0)return pts0.xy;
+    if(n==1)return pts0.zw;
+    if(n==2)return pts1.xy;
+    if(n==3)return pts1.zw;
+    if(n==4)return pts2.xy;
+    if(n==5)return pts2.zw;
+    if(n==6)return pts3.xy;
+    if(n==7)return pts3.zw;
+    if(n==8)return pts4.xy;
+    if(n==9)return pts4.zw;
+    if(n==10)return pts5.xy;
+    if(n==11)return pts5.zw;
+    if(n==12)return pts6.xy;
+    if(n==13)return pts6.zw;
+    if(n==14)return pts7.xy;
+    if(n==15)return pts7.zw;
+    if(n==16)return pts8.xy;
+    if(n==17)return pts8.zw;
+    if(n==18)return pts9.xy;
+    if(n==19)return pts9.zw;
+    if(n==20)return pts10.xy;
+    if(n==21)return pts10.zw;
+    if(n==22)return pts11.xy;
+    return pts11.zw;
+}
+float polygon(float2 uv) {
+    int count=(int)region.w;
+    if(count<3)return 0;
+    bool inside=false;
+    float d=2;
+    float2 a=vertexAt(count-1);
+    for(int j=0;j<24;j++) {
+        if(j>=count)break;
+        float2 b=vertexAt(j);
+        if((a.y>uv.y)!=(b.y>uv.y)) {
+            float crossX=a.x+(b.x-a.x)*(uv.y-a.y)/(b.y-a.y);
+            if(uv.x<crossX)inside=!inside;
+        }
+        float2 s=(b-a)*float2(1,1.7777778), q=(uv-a)*float2(1,1.7777778);
+        float t=saturate(dot(q,s)/max(dot(s,s),0.0000001));
+        d=min(d,length(q-t*s));
+        a=b;
+    }
+    return inside?smoothstep(0,max(.0001,region.z),d):0;
+}
+float3 chroma(float3 c){return c/max(dot(c,float3(1,1,1)),.015);}
+float key_alpha(float3 raw,float3 plate,float4 tune) {
+    float reference=plate.g-tune.x*plate.r-tune.y*plate.b;
+    float signal=raw.g-tune.x*raw.r-tune.y*raw.b;
+    if(reference<.025)return -1;
+    float test=saturate(1-signal/reference);
+    return saturate((test-tune.z)/max(.005,tune.w-tune.z));
+}
+float protect(float3 raw,float3 plate,float4 selected,float4 tuning,float shape) {
+    if(selected.w<.5)return 0;
+    float distance=length(chroma(raw)-chroma(selected.rgb));
+    float diff=length(chroma(raw)-chroma(plate));
+    float k=(1-smoothstep(tuning.x,tuning.x+tuning.y,distance))*smoothstep(.025,.075,diff);
+    k*=smoothstep(.023,.065,max(raw.r,max(raw.g,raw.b)));
+    return k*(tuning.z>.5?shape:1);
+}
+float4 PSAdvanced(V v) : TARGET {
+    float4 old=inputKeyed.Sample(PointClamp,v.uv);
+    float localMask=polygon(v.uv);
+    float2 n=(v.uv-head.xy)/max(head.zw,float2(.001,.001));
+    float edge=max(abs(n.x),abs(n.y));
+    float headMask=(1-smoothstep(1-max(.008,headView.x),1,edge))*headView.y;
+    if(headView.z>.5&&headView.y>.05&&edge<=1.008&&edge>=.988)return float4(1,.01,.01,1);
+    if(headView.w>.5&&headView.y>.05){
+        if(edge<=1)return float4(headMask,headMask,headMask,1);
+        return old;
+    }
+    if(region.y>.5&&localMask>0)return float4(localMask,0,0,1);
+    const float3 raw=inputRaw.Sample(PointClamp,v.uv).rgb;
+    const float3 plate=screenPlate.Sample(PointClamp,v.uv).rgb;
+    float a=old.a;
+    if(region.x>.5&&localMask>0){
+        const float l=key_alpha(raw,plate,localKey);
+        if(l>=0)a=lerp(a,l,localMask);
+    }
+    if(headMask>0){
+        float h=key_alpha(raw,plate,headKey);
+        if(h>=0) {
+            if(headMode.y>.5){
+                const float pre=key_alpha(raw,plate,float4(.70,.70,0,1));
+                h=saturate(old.a+h-pre);
+            }
+            a=lerp(a,h,headMask);
+        }
+    }
+    const float k=max(protect(raw,plate,color0,tolerance0,localMask),
+        max(protect(raw,plate,color1,tolerance1,localMask),protect(raw,plate,color2,tolerance2,localMask)))*(1-headMask);
+    if(k<.0001&&a==old.a&&(headMask<.0001||headMode.x<.5))return old;
+    float3 fg=old.a>.005?old.rgb/old.a:float3(raw.r,min(raw.g,max(raw.r,raw.b)),raw.b);
+    if(headMode.x>.5)fg.g-=max(0,fg.g-max(fg.r,fg.b))*headMask*.7;
+    return float4(saturate(lerp(fg,raw,k))*lerp(a,1,k),lerp(a,1,k));
+}
+float4 PSGuide(V v) : TARGET {
+    float3 c=saturate(inputRaw.Sample(LinearClamp,v.uv).rgb);
+    const float3 low=12.92*c;
+    const float3 high=1.055*pow(c,1.0/2.4)-.055;
+    return float4(c.r<=.0031308?low.r:high.r,
+                  c.g<=.0031308?low.g:high.g,
+                  c.b<=.0031308?low.b:high.b,1);
+}
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(v);
+        pixel_shader = PSAdvanced(v);
+    }
+}
+technique Guide {
+    pass {
+        vertex_shader = VSDefault(v);
+        pixel_shader = PSGuide(v);
+    }
+}
+

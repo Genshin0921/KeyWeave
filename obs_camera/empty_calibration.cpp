@@ -166,6 +166,91 @@ std::vector<float> generate(const std::vector<uint8_t> &bgrx,int *acceptedSuppor
     return result;
 }
 
+std::vector<float> from_preview(const std::vector<uint8_t> &bgrx,Mode mode,Screen screen,
+                                uint32_t x,uint32_t y,int *support,const std::vector<uint8_t> &excluded)
+{
+    if(bgrx.size()!=4*pixels)throw std::runtime_error("Expected 1080x1920 BGRX");
+    if(mode==Mode::Subject) {
+        if(excluded.empty())return generate(bgrx,support,screen);
+        if(excluded.size()!=pixels)throw std::runtime_error("Invalid donor exclusion mask");
+        auto masked=bgrx;
+        // These pixels cannot contribute to the plate; they are filled from
+        // neighboring curtain just like ordinary non-curtain foreground.
+        for(size_t i=0;i<pixels;++i)if(excluded[i])
+            masked[4*i]=masked[4*i+1]=masked[4*i+2]=0;
+        return generate(masked,support,screen);
+    }
+    float lut[256];
+    std::memcpy(lut,rgb_transfer_bits,sizeof(lut));
+    const auto pixel=[&](size_t i,float *p){
+        p[0]=lut[bgrx[4*i+2]];p[1]=lut[bgrx[4*i+1]];p[2]=lut[bgrx[4*i]];p[3]=1.f;
+    };
+    Image out(4*pixels);
+    if(mode==Mode::Empty) {
+        size_t count=0;
+        for(size_t i=0;i<pixels;++i) {
+            auto *p=out.data()+4*i;
+            pixel(i,p);
+            count+=screen_color(p,screen);
+        }
+        // Don't accidentally save a subject as a spatially varying calibration.
+        if(count*1000<pixels*995||!accepted_reference(out,screen))
+            throw std::runtime_error("Empty curtain mode requires a clean frame");
+    } else {
+        if(x>=width||y>=height)throw std::runtime_error("Invalid sample position");
+        float chosen[4]{0,0,0,1};
+        unsigned count=0;
+        for(int yy=std::max(0,int(y)-4);yy<=std::min(int(height)-1,int(y)+4);++yy)
+            for(int xx=std::max(0,int(x)-4);xx<=std::min(int(width)-1,int(x)+4);++xx) {
+                float p[4]; pixel(size_t(yy)*width+size_t(xx),p);
+                if(!screen_color(p,screen))continue;
+                for(int k=0;k<3;++k)chosen[k]+=p[k];
+                ++count;
+            }
+        if(count<15)throw std::runtime_error("Choose a visible green-screen patch");
+        for(int k=0;k<3;++k)chosen[k]/=count;
+        for(size_t i=0;i<pixels;++i)std::copy_n(chosen,4,out.data()+4*i);
+        if(!accepted_reference(out,screen))throw std::runtime_error("Invalid curtain color");
+    }
+    if(support)*support=0;
+    return out;
+}
+
+std::vector<uint8_t> preview_bgrx(const std::vector<float>& plate) {
+    if(plate.size()!=4*pixels)throw std::runtime_error("Invalid plate preview");
+    std::vector<uint8_t> out(4*pixels);
+    for(size_t i=0;i<4*pixels;i+=4){
+        for(int c=0;c<3;++c)out[i+2-c]=uint8_t(std::lround(255*std::clamp(srgb(plate[i+c]),0.f,1.f)));
+        out[i+3]=255;
+    }
+    return out;
+}
+std::vector<float> repair(const std::vector<float>& plate,const std::vector<uint8_t>& excluded,Screen screen) {
+    if(plate.size()!=4*pixels||excluded.size()!=pixels)throw std::runtime_error("Invalid repair input");
+    if(std::none_of(excluded.begin(),excluded.end(),[](auto v){return v!=0;}))return plate;
+    if(std::all_of(excluded.begin(),excluded.end(),[](auto v){return v!=0;}))
+        throw std::runtime_error("No curtain donors remain");
+    Image donors(plate);
+    for(size_t i=0;i<pixels;++i)if(excluded[i]){
+        std::fill_n(&donors[4*i],4,0.f);
+    }else donors[4*i+3]=1.f;
+    const auto started=std::chrono::steady_clock::now();
+    for(int size: {45,91,181,361,721,1441,2881,4097}){
+        Image smoothed=donors;blur(smoothed,4,size,1);
+        Image out=plate;
+        bool complete=true;
+        for(size_t i=0;i<pixels;++i)if(excluded[i]){
+            const auto *p=&smoothed[4*i];
+            if(p[3]<1e-5f){complete=false;break;}
+            for(int k=0;k<3;++k)out[4*i+k]=p[k]/p[3];
+            out[4*i+3]=1.f;
+        }
+        if(complete&&accepted_reference(out,screen))return out;
+        if(std::chrono::steady_clock::now()-started>std::chrono::seconds(15))break;
+    }
+    throw std::runtime_error("Could not repair the selected area");
+}
+
 void save(const std::filesystem::path &path,const std::vector<float> &data)
 {
     if(data.size()!=pixels*4) throw std::runtime_error("Invalid reference size");

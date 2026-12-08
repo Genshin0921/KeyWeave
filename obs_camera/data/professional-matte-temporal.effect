@@ -1,0 +1,42 @@
+uniform float4x4 ViewProj;
+uniform texture2d currentAlpha;
+uniform texture2d currentGuide;
+uniform texture2d previous;
+uniform bool haveHistory;
+
+sampler_state PointClamp {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct Vert {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+Vert VSDefault(Vert v) {
+    v.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    return v;
+}
+float4 PSStabilize(Vert v) : TARGET {
+    float a = currentAlpha.Sample(PointClamp, v.uv).r;
+    float3 rgb = currentGuide.Sample(PointClamp, v.uv).rgb;
+    if (!haveHistory || a <= 0.012 || a >= 0.988)
+        return float4(a, rgb);
+    float4 h = previous.Sample(PointClamp, v.uv);
+    float3 delta = abs(rgb - h.gba);
+    float motion = max(delta.r, max(delta.g, delta.b));
+    float difference = abs(a - h.r);
+    float still = 1.0 - smoothstep(0.009, 0.048, motion);
+    float small = 1.0 - smoothstep(0.065, 0.22, difference);
+    float partial = smoothstep(0.012, 0.06, a) * (1.0 - smoothstep(0.94, 0.988, a));
+    float correction = clamp((h.r - a) * (0.60 * still * small * partial), -0.055, 0.055);
+    return float4(saturate(a + correction), rgb);
+}
+
+technique Draw {
+    pass {
+        vertex_shader = VSDefault(v);
+        pixel_shader = PSStabilize(v);
+    }
+}

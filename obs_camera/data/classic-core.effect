@@ -324,3 +324,147 @@ technique Draw
         pixel_shader = PSPikDespill(vert_in);
     }
 }
+
+uniform texture2d protectedKeyed;
+uniform texture2d protectedRaw;
+uniform float4 protectHorizontal;
+uniform float4 protectVertical;
+uniform bool useProtection;
+uniform bool recoverGreenStrands;
+uniform float protectFeather;
+uniform texture2d strandCore;
+uniform float fineDetail;
+uniform float solidColorStrength;
+uniform float plateGain;
+uniform float2 strandTexel;
+uniform float2 strandWeights;
+
+// Use full-resolution camera color as an independent check on the denoised
+// core. Recover a little coverage only where the old matte has a nearby
+// coherent foreground anchor, never by lowering the global black point.
+float4 recover_strands(float4 keyed, float2 uv, float3 raw, float3 plate)
+{
+    if (fineDetail <= 0.0 || keyed.a >= 0.85 || plate.g < 0.025 ||
+        plate.g <= max(plate.r,plate.b)) return keyed;
+    float2 weights = strandWeights;
+    float rawKey = max(0.0,raw.g - dot(raw.rb,weights));
+    float plateKey = plate.g - dot(plate.rb,weights);
+    if (plateKey < 0.018) return keyed;
+    float evidence = saturate(1.0 - rawKey / plateKey);
+    // An intact green screen at normal exposure must never be lifted.
+    if (evidence < 0.06 || raw.g >= plate.g * 1.06) return keyed;
+
+    float base = strandCore.Sample(textureSampler,uv).a;
+    if (max(base,evidence) <= keyed.a + 0.012) return keyed;
+    float2 dx = float2(strandTexel.x * 2.0,0.0);
+    float2 dy = float2(0.0,strandTexel.y * 2.0);
+    float nearby = max(max(strandCore.Sample(textureSampler,uv+dx).a,
+                           strandCore.Sample(textureSampler,uv-dx).a),
+                       max(strandCore.Sample(textureSampler,uv+dy).a,
+                           strandCore.Sample(textureSampler,uv-dy).a));
+    float2 d = strandTexel * 4.0;
+    float farther = max(max(strandCore.Sample(textureSampler,uv+d).a,
+                            strandCore.Sample(textureSampler,uv-d).a),
+                        max(strandCore.Sample(textureSampler,uv+float2(d.x,-d.y)).a,
+                            strandCore.Sample(textureSampler,uv+float2(-d.x,d.y)).a));
+    float anchor = max(smoothstep(0.15,0.62,nearby),0.70*smoothstep(0.36,0.80,farther));
+    if (anchor <= 0.0) return keyed;
+    // If core had no edge evidence, require stronger full-resolution contrast.
+    float agreement = lerp(smoothstep(0.11,0.28,evidence),1.0,smoothstep(0.015,0.13,base));
+    float target = max(base,evidence*0.78);
+    float recovered = min(0.55,max(0.0,target-keyed.a)) * anchor * agreement *
+                      fineDetail * (1.0-smoothstep(0.60,0.85,keyed.a));
+    if (recovered <= 0.0001) return keyed;
+    float alpha = saturate(keyed.a + recovered);
+
+    // Premultiplied residual: remove the calibrated screen from the added
+    // coverage and suppress green spill on the recovered contribution only.
+    float3 background = plate / max(0.05,plateGain);
+    float3 premul = max(0.0,raw-(1.0-alpha)*background);
+    float3 strand = saturate(premul / max(0.001,alpha));
+    strand.g = min(strand.g,max(strand.r,strand.b)+0.025);
+    return float4(keyed.rgb + strand * (alpha-keyed.a),alpha);
+}
+
+// Accept bright, saturated two-channel colors well away from the known
+// screen. A slightly green dark strand, a reflection, or warm skin is not
+// enough evidence to replace the classic despill with unprocessed RGB.
+float confident_solid_color(float3 rgb)
+{
+    float cyanBrightness = min(rgb.g,rgb.b);
+    float cyan = smoothstep(0.19,0.32,cyanBrightness)
+               * (1.0-smoothstep(0.30,0.49,rgb.r/max(0.001,cyanBrightness)))
+               * smoothstep(0.72,0.88,rgb.b/max(0.001,rgb.g));
+    float warmBrightness = min(rgb.r,rgb.g);
+    float warm = smoothstep(0.24,0.41,warmBrightness)
+               * (1.0-smoothstep(0.10,0.24,rgb.b/max(0.001,warmBrightness)))
+               * smoothstep(0.37,0.46,rgb.g/max(0.001,rgb.r))
+               * smoothstep(0.88,0.995,rgb.r/max(0.001,rgb.g));
+    return max(cyan,warm);
+}
+float4 correct_stable_solids(float4 keyed,float2 uv,float3 raw,float3 plate)
+{
+    if (solidColorStrength <= 0.0 || keyed.a < 0.9995 ||
+        plate.g <= max(plate.r,plate.b)) return keyed;
+    float confidence = confident_solid_color(raw);
+    if (confidence <= 0.0 || strandCore.Sample(textureSampler,uv).a < 0.9995)
+        return keyed;
+    // Require a small coherent solid-color patch, not merely opaque alpha.
+    // The taps are in input pixels so the test scales across OBS canvases.
+    float2 dx = float2(strandTexel.x*2.0,0.0);
+    float2 dy = float2(0.0,strandTexel.y*2.0);
+    float2 diag = dx+dy;
+    float2 anti = dx-dy;
+    float ring = 1.0;
+    float3 mean = float3(0.0,0.0,0.0);
+    [unroll] for (int j=0;j<8;++j) {
+        float2 p = j==0?dx:j==1?-dx:j==2?dy:j==3?-dy:
+                   j==4?diag:j==5?-diag:j==6?anti:-anti;
+        float2 pos = uv+p;
+        ring = min(ring,protectedKeyed.Sample(textureSampler,pos).a);
+        mean += abs(protectedRaw.Sample(textureSampler,pos).rgb-raw);
+    }
+    if (ring < 0.9995) return keyed;
+    mean *= 0.125;
+    float flat = 1.0-smoothstep(0.012,0.048,max(max(mean.r,mean.g),mean.b));
+    float3 c = raw/max(0.005,raw.r+raw.g+raw.b);
+    float3 b = plate/max(0.005,plate.r+plate.g+plate.b);
+    float separation = smoothstep(0.16,0.25,b.g-c.g);
+    return float4(lerp(keyed.rgb,raw*keyed.a,solidColorStrength*confidence*flat*separation),keyed.a);
+}
+
+float4 PSProtected(VertData vert_in) : TARGET
+{
+    float2 uv = vert_in.uv;
+    float4 keyed = protectedKeyed.Sample(textureSampler, uv);
+    float4 raw = protectedRaw.Sample(textureSampler, uv);
+    raw.w = 1.0;
+    if (recoverGreenStrands) {
+        float3 plate = refImage.Sample(textureSampler,uv).rgb;
+        // Original 1.3.3 strand pass remains unchanged. Only pixels that
+        // were already opaque before it ran are eligible for RGB correction.
+        if (keyed.a >= 0.9995)
+            keyed = correct_stable_solids(keyed,uv,raw.rgb,plate);
+        else
+            keyed = recover_strands(keyed,uv,raw.rgb,plate);
+    }
+    if (!useProtection) return keyed;
+    // Intersection of four inward half-planes, with feathering into the mask.
+    float top = uv.y - lerp(protectHorizontal.x,protectHorizontal.y,uv.x);
+    float bottom = lerp(protectHorizontal.z,protectHorizontal.w,uv.x) - uv.y;
+    float left = uv.x - lerp(protectVertical.x,protectVertical.y,uv.y);
+    float right = lerp(protectVertical.z,protectVertical.w,uv.y) - uv.x;
+    float distance = min(min(top,bottom),min(left,right));
+    if (distance <= 0.0) return keyed;
+    if (protectFeather <= 0.0 || distance >= protectFeather) return raw;
+    return lerp(keyed, raw, smoothstep(0.0, protectFeather, distance));
+}
+
+technique DrawProtected
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader = PSProtected(vert_in);
+    }
+}

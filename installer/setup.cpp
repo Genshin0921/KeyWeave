@@ -15,6 +15,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../version.h"
+#include "uninstall_registration.hpp"
 
 namespace fs=std::filesystem;
 using Microsoft::WRL::ComPtr;
@@ -22,7 +24,7 @@ struct Item {const wchar_t *path; unsigned id; size_t length; unsigned component
 constexpr Item Payload[]={
 #include "payload.inc"
 };
-constexpr wchar_t Caption[]=L"织影 KeyWeave 安装器";
+constexpr wchar_t Caption[]=L"织影安装器";
 struct Error {std::wstring message;};
 [[noreturn]] void fail(const std::wstring &why){throw Error{why};}
 [[noreturn]] void winfail(const std::wstring &why){const auto n=GetLastError();fail(why+L"（Windows "+std::to_wstring(n)+L"）");}
@@ -205,21 +207,120 @@ void write_resource(Decoder &d,const Item &i,const fs::path &file){
         if(!out)fail(L"写入安装暂存失败");
     }
 }
-struct Change { fs::path rel,dst,staged,prior; bool existed{},replaced{}; };
-fs::path install(const fs::path &root,unsigned mask){
+struct Change {fs::path rel,dst,staged,prior;bool existed{},replaced{};};
+
+unsigned upgrade_components(const fs::path &root,unsigned mask) {
+    // A single-component choice adds only that component on a clean OBS.
+    // Any existing KeyWeave components are upgraded as a set.
+    for(const auto &i:Payload)
+        if(fs::path(i.path)!=keyweave_registration::Uninstaller&&entry(inspect(root,i.path),false))mask|=i.component;
+    return mask;
+}
+
+using TypedPath=std::pair<fs::path,bool>;
+std::vector<TypedPath> managed_job_paths() {
+    std::vector<TypedPath> allowed{{L"manifest.tsv",false},{L"previous",true},{L"staged",true}};
+    for(const auto *section:{L"previous",L"staged"})for(const auto &item:Payload){
+        auto p=fs::path(section)/fs::path(item.path);
+        allowed.emplace_back(p,false);
+        for(p=p.parent_path();!p.empty();p=p.parent_path())allowed.emplace_back(p,true);
+    }
+    return allowed;
+}
+
+bool previous_manifest(const fs::path &file) {
+    if(!entry(file,false)||fs::file_size(file)>8192)return false;
+    std::ifstream in(file,std::ios::binary);
+    std::string version,header,line;
+    if(!std::getline(in,version)||!std::getline(in,header)||header!="previous-file\trelative-path")
+        return false;
+    if(version!="KeyWeave 1.0.0"&&version!="KeyWeave 1.0.1"&&version!="KeyWeave 1.1.0"&&
+       version!="KeyWeave 1.2.0"&&version!="KeyWeave 1.3.0")return false;
+    unsigned count=0;
+    while(std::getline(in,line)){
+        const auto pos=line.find('\t');
+        if(pos==std::string::npos)return false;
+        const auto action=line.substr(0,pos);
+        if(action!="new file"&&action!="restore from previous/")return false;
+        const auto path=line.substr(pos+1);
+        if(!std::any_of(std::begin(Payload),std::end(Payload),[&](const Item &i){
+            return path==fs::path(i.path).generic_u8string();}))return false;
+        ++count;
+    }
+    return in.eof()&&count>0&&count<=std::size(Payload);
+}
+
+bool supported_job_name(const fs::path &p) {
+    // Only date/time, PID and tick-based directories named by previous installers.
+    const auto s=p.filename().wstring();
+    if(s.size()<20||s[8]!=L'-'||s[15]!=L'-')return false;
+    int separator=0;
+    for(wchar_t c:s) {
+        if(c==L'-')++separator;
+        else if(c<L'0'||c>L'9')return false;
+    }
+    return separator==3&&s.back()!=L'-';
+}
+
+bool remove_managed_job(const fs::path &job,bool historical) {
+    try {
+        if(!entry(job,true))return true;
+        if(historical&&(!supported_job_name(job)||!previous_manifest(job/L"manifest.tsv")))return false;
+        const auto allowed=managed_job_paths();
+        std::vector<fs::path> nodes;
+        // Do not follow links, use any path from a manifest, or recursively
+        // remove files that were not written by a KeyWeave installer.
+        for(const auto &node:fs::recursive_directory_iterator(job)){
+            auto p=node.path();
+            auto attr=GetFileAttributesW(p.c_str());
+            if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+            const bool directory=(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
+            const auto rel=p.lexically_relative(job);
+            if(!std::any_of(allowed.begin(),allowed.end(),[&](const TypedPath &a){
+                return a.second==directory&&a.first==rel;}))return false;
+            nodes.push_back(std::move(p));
+        }
+        // Remove files then empty folders, never remove_all.
+        for(auto i=nodes.rbegin();i!=nodes.rend();++i){
+            auto a=GetFileAttributesW(i->c_str());
+            if(a==INVALID_FILE_ATTRIBUTES||(a&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+            if(!(a&FILE_ATTRIBUTE_DIRECTORY)&&(a&FILE_ATTRIBUTE_READONLY))
+                if(!SetFileAttributesW(i->c_str(),a&~FILE_ATTRIBUTE_READONLY))return false;
+            if(!fs::remove(*i))return false;
+        }
+        return fs::remove(job);
+    }catch(...){return false;}
+}
+
+bool clean_old_backups(const fs::path &root) {
+    try {
+        const auto dir=inspect(root,L"KeyWeave-backups",true);
+        if(!entry(dir,true))return true;
+        bool clean=true;
+        std::vector<fs::path> candidates;
+        for(auto &item:fs::directory_iterator(dir))if(supported_job_name(item.path()))candidates.push_back(item.path());
+        for(const auto &job:candidates)if(!remove_managed_job(job,true))clean=false;
+        if(fs::is_empty(dir))fs::remove(dir);
+        else clean=false;
+        return clean;
+    }catch(...){return false;}
+}
+
+bool elevated();
+bool install(const fs::path &root,unsigned mask){
     no_obs_process();
-    const auto backup=inspect(root,L"KeyWeave-backups",true);
-    fs::create_directories(backup);
-    SYSTEMTIME t{};GetLocalTime(&t);
-    wchar_t id[96]{};
-    swprintf_s(id,L"%04u%02u%02u-%02u%02u%02u-%lu-%llu",unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),
-               unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),GetCurrentProcessId(),GetTickCount64());
-    const fs::path job=backup/id;
-    if(!fs::create_directory(job))fail(L"备份工作目录已存在");
-    Decoder decoder;
+    const auto lockPath=inspect(root,L".keyweave-install.lock");
+    Handle lock{CreateFileW(lockPath.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+                             FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr)};
+    if(lock.v==INVALID_HANDLE_VALUE)winfail(L"无法锁定安装位置，可能已有安装正在进行");
+    mask=upgrade_components(root,mask);
+    const auto job=inspect(root,L".keyweave-install-"+std::to_wstring(GetCurrentProcessId())+
+                                  L"-"+std::to_wstring(GetTickCount64()),true);
+    if(!fs::create_directory(job))fail(L"临时安装目录已存在");
     std::vector<Change> changes;
     try{
-        // Stage and back up every selected file before touching active plugin files.
+        Decoder decoder;
+        // Rollback copies live only for the duration of this transaction.
         for(const auto &i:Payload){
             if(!(mask&i.component))continue;
             const fs::path rel=i.path;
@@ -234,10 +335,10 @@ fs::path install(const fs::path &root,unsigned mask){
             changes.push_back(std::move(c));
         }
         std::ofstream listing(job/L"manifest.tsv",std::ios::binary);
-        listing<<"KeyWeave 1.1.0\nprevious-file\trelative-path\n";
+        listing<<"KeyWeave " KEYWEAVE_VERSION "\nprevious-file\trelative-path\n";
         for(const auto &f:changes)listing<<(f.existed?"restore from previous/":"new file")<<'\t'<<f.rel.generic_u8string()<<'\n';
         listing.close();
-        if(!listing)fail(L"无法保存回滚清单");
+        if(!listing)fail(L"无法保存临时回滚清单");
         no_obs_process();
         for(auto &c:changes){
             inspect(root,c.rel);
@@ -246,6 +347,12 @@ fs::path install(const fs::path &root,unsigned mask){
                 winfail(L"无法更新 "+c.rel.wstring());
             c.replaced=true;
         }
+        namespace reg=keyweave_registration;
+        const HKEY hive=reg::mask_for(HKEY_LOCAL_MACHINE,root)?HKEY_LOCAL_MACHINE:
+            (reg::mask_for(HKEY_CURRENT_USER,root)||!elevated()?HKEY_CURRENT_USER:HKEY_LOCAL_MACHINE);
+        size_t bytes=0;
+        for(const auto &item:Payload)if(item.component&mask)bytes+=item.length;
+        reg::install(hive,root,mask,unsigned((bytes+1023)/1024),KEYWEAVE_VERSION_W);
     }catch(...){
         bool rollback=true;
         for(auto i=changes.rbegin();i!=changes.rend();++i){
@@ -253,10 +360,12 @@ fs::path install(const fs::path &root,unsigned mask){
             const bool restored=i->existed?CopyFileW(i->prior.c_str(),i->dst.c_str(),FALSE)!=FALSE:DeleteFileW(i->dst.c_str())!=FALSE;
             rollback=rollback&&restored;
         }
-        if(!rollback)fail(L"有文件未能自动回滚。请保留备份目录："+job.wstring());
+        if(!rollback)fail(L"有文件未能自动回滚。请保留临时目录："+job.wstring());
+        remove_managed_job(job,false);
         throw;
     }
-    return job;
+    const bool temporaryRemoved=remove_managed_job(job,false);
+    return clean_old_backups(root)&&temporaryRemoved;
 }
 unsigned select_components(){
     const TASKDIALOG_BUTTON buttons[]={{100,L"安装摄像头来源和效果滤镜"},{101,L"只安装织影摄像头"},{102,L"只安装织影抠像滤镜"}};
@@ -264,7 +373,7 @@ unsigned select_components(){
     dlg.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
     dlg.dwCommonButtons=TDCBF_CANCEL_BUTTON;dlg.pszWindowTitle=Caption;dlg.pszMainIcon=TD_INFORMATION_ICON;
     dlg.pszMainInstruction=L"织影 KeyWeave · OBS 绿幕";
-    dlg.pszContent=L"已验收：Windows x64、OBS 30.0.2、1080×1920 SDR。两个入口可以同时安装，但同一视频来源只抠一次。";
+    dlg.pszContent=L"首次安装可以只选一个组件。升级时，已安装的织影组件会一起更新，不保留旧版副本。";
     dlg.cButtons=3;dlg.pButtons=buttons;dlg.nDefaultButton=100;
     int r=0;
     if(FAILED(TaskDialogIndirect(&dlg,&r,nullptr,nullptr)))fail(L"无法打开安装界面");
@@ -316,7 +425,7 @@ fs::path choose_target(const std::vector<Candidate> &found){
 }
 unsigned confirm_target(const fs::path &path){
     const TASKDIALOG_BUTTON buttons[]={{100,L"安装到此 OBS"},{101,L"更改安装位置"}};
-    const auto detail=path.wstring()+L"\n\n会备份旧插件文件，不改 OBS 场景和参考图。";
+    const auto detail=path.wstring()+L"\n\n直接替换已安装的织影组件，成功后清理旧版本副本。不改 OBS 场景和参考图。";
     TASKDIALOGCONFIG dlg{};dlg.cbSize=sizeof(dlg);dlg.hInstance=GetModuleHandleW(nullptr);
     dlg.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION;
     dlg.dwCommonButtons=TDCBF_CANCEL_BUTTON;dlg.pszWindowTitle=Caption;
@@ -365,8 +474,8 @@ int elevate_install(const fs::path &root,unsigned mask){
     Handle child{op.hProcess};
     if(!child.v||WaitForSingleObject(child.v,INFINITE)!=WAIT_OBJECT_0)winfail(L"无法等待安装结果");
     DWORD code=1;
-    if(!GetExitCodeProcess(child.v,&code)||code!=0)fail(L"安装未完成。请检查 OBS 是否已退出，或尝试选择可写的便携 OBS。");
-    return 0;
+    if(!GetExitCodeProcess(child.v,&code)||(code!=0&&code!=3))fail(L"安装未完成。请检查 OBS 是否已退出，或尝试选择可写的便携 OBS。");
+    return static_cast<int>(code);
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     bool gui=true;
@@ -405,18 +514,20 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
                 if(!alt.empty())target=validate_root(alt);
             }
             no_obs_process();
-            if(needs_write_permission(target,mask)&&!elevated()){
+            mask=upgrade_components(target,mask);
+            if((needs_write_permission(target,mask)||keyweave_registration::mask_for(HKEY_LOCAL_MACHINE,target))&&!elevated()){
                 const auto rc=elevate_install(target,mask);
-                MessageBoxW(nullptr,L"安装完成。重新打开 OBS 即可使用。旧插件文件位于 OBS 根目录的 KeyWeave-backups。",
-                            Caption,MB_OK|MB_ICONINFORMATION);
+                MessageBoxW(nullptr,rc==0?L"安装完成。重新打开 OBS 即可使用。可在控制面板「程序和功能」中卸载织影。":
+                            L"新版已安装。部分备份文件受权限保护、正在使用或不属于织影安装器，已保留。",
+                            Caption,MB_OK|(rc==0?MB_ICONINFORMATION:MB_ICONWARNING));
                 return rc;
             }
         }
-        const auto backup=install(target,mask);
-        if(gui){
-            const auto msg=L"安装完成。重新打开 OBS 即可使用。\n回滚清单：\n"+(backup/L"manifest.tsv").wstring();
-            MessageBoxW(nullptr,msg.c_str(),Caption,MB_OK|MB_ICONINFORMATION);
-        }return 0;
+        const bool cleaned=install(target,mask);
+        if(gui)MessageBoxW(nullptr,cleaned?L"安装完成。重新打开 OBS 即可使用。可在控制面板「程序和功能」中卸载织影。":
+                             L"新版已安装。部分备份文件受权限保护、正在使用或不属于织影安装器，已保留。",
+                             Caption,MB_OK|(cleaned?MB_ICONINFORMATION:MB_ICONWARNING));
+        return cleaned?0:3;
     } catch(const Error &e){
         if(gui)MessageBoxW(nullptr,e.message.c_str(),Caption,MB_OK|MB_ICONERROR);
     }catch(const std::exception &e){
